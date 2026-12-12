@@ -1,0 +1,15 @@
+{
+  "0x099DE54F": "You've chosen to check out the bowling alley ~1~ with Mandy. You can set a new destination anytime.",
+  "0x1D1A9422": "Hold ~INPUT_SHOW_SWITCH_CHARACTER|Gutter~ to access partner actions. Select 'You Drive' by pressing ~INPUT_FRONTEND_ACCEPT~ when near your vehicle to ask Mandy to drive.",
+  "0x3078301E": "You've chosen to pick up Mandy's car from the impound ~1~ You can set a new destination anytime.",
+  "0x3FABD680": "Jason's car is the Tulip ~BLIP_STYLE_PERSONAL_VEHICLE~ Mandy's car has been impounded ~1~ and can be recovered.",
+  "0x424EBBB8": "You've chosen to check out the pawn shop ~1~ with Mandy. You can set a new destination anytime.",
+  "0x593908E5": "Go to the ~o~motel kitchen~s~ with Mandy",
+  "0x6108F517": "You abandoned Mandy.",
+  "0x960C08EC": "You've chosen to check out the mud club ~1~ with Mandy. You can set a new destination anytime.",
+  "0x9FE371D9": "Hold and release ~INPUT_SHOW_SWITCH_CHARACTER|Gutter~ to access partner actions. Select 'You Drive' by pressing ~INPUT_FRONTEND_ACCEPT~ when near your vehicle to ask Mandy to drive.",
+  "0xAA2A1581": "Buy Mandy a ~o~coffee~s~",
+  "0xC12129CD": "Jason's car is the Tulip ~BLIP_STYLE_PERSONAL_VEHICLE~ Use Scooter Bros ~BLIP_APP_VEHICLE_MANAGEMENT~ to recover Mandy's vehicle.",
+  "0xCB4402B8": "Select one of Mandy's suggestions",
+  "0xFD513B01": "Ask Mandy to drive"
+}

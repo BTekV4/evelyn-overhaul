@@ -1,0 +1,23 @@
+# Build outputs
+/dll/target/
+**/target/
+
+# Game archives & local mirrors (never commit stock or patched Rockstar game files)
+# Note: patches/rpf_lite/ contains minimal JSON/PNG text/UI overlays named after target RPF directories.
+*.rpf
+!patches/rpf_lite/**/
+!patches/rpf_lite/**/*.json
+!patches/rpf_lite/**/*.png
+*.ttpf
+*.awc
+*.exe
+*.pdb
+
+# Runtime logs, caches, saves, and temp work folders (root-anchored so patches/rpf_lite/**/data/ is tracked)
+*.log
+.mandy_rpf_work/
+/cache/
+/data/
+/logs/
+*.tmp
+*.bak

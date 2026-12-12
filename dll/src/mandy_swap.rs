@@ -1,0 +1,1923 @@
+﻿//! Mandy protagonist swap + Story/Mission Outfit Preserver (game build 1.0.2.1).
+//!
+//! 1. Every `LUCIA_MODEL` ped (player & cutscene peds) is dressed in Mandy's look (`MANDY_KEY`),
+//!    giving Mandy's face, head, hair, eyes, brows, lashes, skin tone, nails, and body shape.
+//! 2. Whenever the game dresses or builds Lucia in a Lucia story/mission look (e.g., prison
+//!    jumpsuit, prison ankle monitor, community service vest, heist gear, cutscene outfits),
+//!    we capture that original look, keep its files loaded, extract ONLY its wearable clothing &
+//!    accessory pieces (verified against `RVA_ITEM_DEF` slot hashes + `LUCIA_BODY` exclusion),
+//!    and atomically swap Mandy's default clothes for those exact story clothing pieces on the
+//!    game's script thread under `RVA_NATIVES_LOCK`.
+//! 3. NPC Mandy peds (`MANDY_KEY`) are swapped to Lucia (`swap_places`), so there are no twin Mandys.
+
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use super::hook::{self, Patch, Regs};
+use super::{log, mem};
+
+// --- Verified game RVAs (build 1.0.2.1) ---
+const MAP_COUNT: usize = 0x076d_5cd4;
+const MAP_BUCKETS: usize = 0x076d_5cd8;
+const IN_USE: usize = 0x076d_5cc0;
+const RECORDS: usize = 0x076d_5c98;
+const STRIDE: usize = 0x076d_5ca0;
+const BUCKET: usize = 0x58;
+const NO_MODEL: u32 = 0x3f_ffff;
+const RECORD_WARDROBE: usize = 0x21c;
+const MOST_LOOKS: usize = 128;
+
+const RVA_PLAYER_PED: usize = 0x0ab5_6e38;
+const CREATE_PLAYER: usize = 0x0267_38d0;
+const CREATE_PLAYER_PROLOGUE: [u8; 10] = [0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xC0, 0x01, 0x00, 0x00];
+const APPLY_OUTFIT: usize = 0x0277_8520;
+const APPLY_OUTFIT_PROLOGUE: [u8; 19] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x08, 0x01, 0x00, 0x00,
+];
+const BUILD_PED: usize = 0x00dc_3fb0;
+const BUILD_PED_PROLOGUE: [u8; 14] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x60];
+const WRAPPER_DRESS_SITE: usize = 0x019e_4ec8;
+const EVERY_FRAME_SITE: usize = 0x021f_1fe4;
+const EVERY_FRAME_TARGET: usize = 0x00c4_ce10;
+const DEFAULT_LOOK: usize = 0x05b5_6080;
+const LOAD_LOOK: usize = 0x05ba_fa20;
+
+// Composer / piece inspection RVAs.
+const RVA_COMPOSER_LOCK: usize = 0x0789_5ab8;
+const RVA_REQ_ALLOC: usize = 0x01ad_8d40;
+const RVA_REQ_RELEASE: usize = 0x01ad_8a70;
+const RVA_REQ_CLEAR: usize = 0x0277_50b0;
+const RVA_REQ_ADD_LOOK: usize = 0x0277_5560;
+const RVA_REQ_GET: usize = 0x0277_2490;
+const RVA_ITEM_DEF: usize = 0x0006_5fb0;
+const SLOT_BODYNIPPLES: u32 = 0x560b_fb65;
+const LUCIA_NIPPLES: u32 = 0xc4a5_0ff5;
+const BASE_VARIANT: u32 = 0x44e2_1c90;
+
+// Atomic clothing request & worn-list RVAs (verified against 0x143850c10).
+const RVA_PUT_PIECE: usize = 0x0385_0c10;
+const PUT_PIECE_ENTRY: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x56];
+const RVA_GET_PED_COMP: usize = 0x00fe_83b0;
+const RVA_GET_PED_FLAGS: usize = 0x04ef_6280;
+const RVA_COMP_USE_REQ: usize = 0x00ab_f950;
+const RVA_GET_REQ_INFO: usize = 0x04e5_9150;
+const RVA_REQ_INIT: usize = 0x01aa_b2b0;
+const RVA_REQ_ATTACH: usize = 0x01ad_8a60;
+const RVA_REQ_REMOVE: usize = 0x0277_7040;
+const RVA_REQ_ADD: usize = 0x01d8_e120;
+const RVA_REQ_SUBMIT: usize = 0x0279_93d0;
+const RVA_PED_POOL: usize = 0x0abb_6918;
+const RVA_CB1_INVOKE: usize = 0x0279_9230;
+const RVA_CB1_COPY: usize = 0x0236_c450;
+const RVA_CB2_INVOKE: usize = 0x0279_9220;
+const RVA_CB2_COPY: usize = 0x013b_41f0;
+const RVA_CB_NOOP: usize = 0x0000_4380;
+const RVA_COMP_MUL: usize = 0x0abb_eecc;
+const RVA_COMP_TABLE: usize = 0x0abb_eed8;
+const RVA_COMP_POOL: usize = 0x0abb_eee8;
+
+// Natives lock hook (script thread execution).
+const RVA_LOCK: usize = 0x0000_4b40;
+const LOCK_ENTRY: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x56];
+const RVA_UNLOCK: usize = 0x04d9_dab0;
+const RVA_NATIVES_LOCK: usize = 0x0aad_44e0;
+
+// --- Character & body hashes ---
+const LUCIA_KEY: u64 = 0x6b13_b6b4_3f95_9856;
+const MANDY_KEY: u64 = 0x9546_0bfd_b390_7738;
+/// Dancer ped model (`packs.rpf@3a60010`) that registers BOTH Mandy's skintone-matched nipples
+/// (`0x768f_20fb`) AND Mandy's skintone-matched female genitals (`0x1ee1_efb2`, lower diffuse
+/// `0x02c1b0930d8c1f3f`, byte-for-byte identical to Mandy's `bodylowers` `0x2d33_8191`).
+const MANDY_TONE_MODEL_KEY: u64 = 0x60c2_ed33_168c_a0ab;
+
+const MANDY_BODY_UPPERS: u32 = 0x806b_7d17;
+const MANDY_BODY_LOWERS: u32 = 0x2d33_8191;
+const MANDY_HEAD: u32 = 0xda41_b1ae;
+const MANDY_DEFAULT_TANK: u32 = 0x00f9_06ae;
+const MANDY_DEFAULT_NECKLACE: u32 = 0xbcb9_eef9;
+
+const LUCIA_BODY_UPPERS: u32 = 0x492e_ee75;
+const LUCIA_BODY_LOWERS: u32 = 0x07d2_7af3;
+
+/// Mandy's own body/head/hair/shape/nude pieces: NEVER copied onto NPC Lucia during reverse swap.
+const MANDY_BODY: [u32; 9] = [
+    MANDY_BODY_UPPERS,
+    MANDY_BODY_LOWERS,
+    MANDY_HEAD,
+    0x4f8b_73eb, // Mandy default hair
+    0x5d78_8b10, // Mandy default hair color
+    0xd915_aece, // Mandy bodyshape preset
+    0x768f_20fb, // Mandy-tone nipples
+    0x1ee1_efb2, // Mandy-tone female genitals
+    0x1058_a252, // shared fr1 pubic hair
+];
+
+/// Lucia's own body/head/invisible-bra/nude pieces: NEVER copied onto Mandy.
+#[rustfmt::skip]
+const LUCIA_BODY: [u32; 28] = [
+    0x0156_dbab, 0x06be_d6f8, 0x07d2_7af3, 0x144e_6ee3, 0x1c2a_333b, 0x1da9_07af, 0x202c_c73f, 0x343c_3d48,
+    0x4086_335a, 0x492e_ee75, 0x4940_0ca6, 0x5ba5_864b, 0x5ca5_6403, 0x5f68_91a8, 0x6675_a3a8, 0x998d_7603,
+    0x9b09_8d4e, 0xa4ee_28a8, 0xabc6_37da, 0xb669_3d58, 0xc4a5_0ff5, 0xc692_bc3f, 0xcd0b_9b15, 0xdc18_0dce,
+    0xdd50_0b66, 0xdde9_3772, 0xf058_5a87, 0xf4bb_0664,
+];
+
+/// Strictly wearable outer/under clothing & accessory slots (verified against decoded Lucia & Mandy PSOs).
+/// NEVER includes Heads, EYES, eyecaps, teeth, bodyuppers, bodylowers, brows, lashes, SKINTONE,
+/// Hair, haircolor, fingernails, toenails, BODYNIPPLES, bodygenitals, bodyhairgenitals, piercings,
+/// or any body-shape region parameter.
+#[rustfmt::skip]
+const CLOTHING_SLOTS: &[u32] = &[
+    // Tops & outerwear
+    0xb717_4333, // Tshirts
+    0x3f50_f104, // Tanktops
+    0x1b3e_549c, // shirts
+    0x70d4_be6a, // Hoodies
+    0xb82d_0dba, // Jackets
+    0xac64_1c9a, // GILETS (hi-vis vest)
+    0xe06d_30ce, // Coats
+    0x485e_e834, // Vests
+    0x1f46_faee, // Sweaters
+    0x690f_fee0, // outer top variant
+    0x96b7_9275, // bodice
+    0x1b2a_e76c, // outer layer
+    // One-pieces / jumpsuits / dresses / uniforms
+    0xac82_ad6b, // Fullbody (boilersuit / jumpsuit / romper / scuba)
+    0x8024_7d56, // Jumpsuits
+    0xe067_789f, // dress
+    0xa292_6f9b, // Dresses
+    0xa90a_e93c, // Overalls
+    0xbcfe_ad6c, // Rompers
+    0xf2a8_5059, // Bodysuits
+    // Bottoms
+    0x1d4c_528a, // Pants
+    0x9173_11a8, // Shorts
+    0xa0e3_ab7f, // Skirts
+    // Footwear
+    0xd7c6_badd, // Shoes
+    0x777e_c6ef, // Boots
+    0x7b42_0f92, // socks
+    // Underwear & swimwear
+    0xa997_270c, // Bras
+    0x3459_6ce1, // basetops
+    0xb26e_035d, // lingerie
+    0x1fa3_2872, // Swimsuit
+    0x768b_c00a, // undies
+    0x4e34_7dc1, // basebottoms
+    // Mission / prison / wearable accessories
+    0xc612_ee21, // ankletsprison (prison ankle monitor)
+    0x76f0_e272, // apronwaist
+    0xcb93_90d3, // beltattachmentmilitary
+    0x192e_2c0b, // braceletbangle
+    0x284f_1925, // Necklaces
+    0x5fc2_9285, // Neckwear
+    0xe42f_a6f7, // Bracelets
+    0x7fe8_4e9e, // watches
+    0xd49a_5421, // SHADES
+    0xaa76_2282, // specs
+    0xb8f8_d0ae, // Bandanas
+    0x7939_aa29, // Rings
+    0x9925_c067, // HATS
+    0x119f_1244, // helmets
+    0x7505_ef42, // Masks
+    0x7a4c_dfc3, // goggles
+    0xbcc9_a791, // Headphones
+    0x2a22_b906, // Scarves
+    0xa6d1_34c6, // Belts
+    0xbf71_8b3a, // WRAPS
+    0xeabe_0032, // Gloves
+    0xa0d2_7180, // backpacks
+    0xf8bb_65be, // ArmorTorso
+    0x2385_8dce, // ArmorArm
+    0x2558_4db6, // camera
+    0xa478_703e, // Lights
+    0xf964_bfb7, // tags
+];
+
+/// Work boots (`bootswork_fr1_005_mid_fh_full`) whose static PSO slot is 0 (inherited from parent).
+const KNOWN_EXTRA_CLOTHING: &[u32] = &[0x80af_50fc];
+
+/// Additional wearable clothing/accessory slots that NPC scene outfits (e.g. Mandy's Pipeworks look)
+/// may use beyond `CLOTHING_SLOTS`. Strictly clothing & wearable accessories ONLY — never body/head/hair/skin.
+#[rustfmt::skip]
+const NPC_EXTRA_CLOTHING_SLOTS: &[u32] = &[
+    0x8ac8_0303, // earrings
+    0x05cb_9f45, // glasses
+    0x05e4_7ca6, // eyewear
+    0x1a5c_8a82, // ties
+    0x6bc9_3976, // bags
+    0x647d_89bd, // chokers
+    0xb712_aa9f, // stockings
+    0x4217_f5c3, // tights
+    0x4741_de6a, // wristbands
+    0xf9ad_1a06, // headwear
+    0xf9ca_e184, // caps
+    0xc295_9683, // hoods
+    0xb6db_b95b, // bikinis
+    0x70dd_e480, // swimwear
+    0x0129_0b85, // swimsuits
+    0x889e_f311, // purses
+    0x8d15_0d40, // handbags
+    0xf408_b0aa, // leggings
+    0xcec8_ada4, // armwear
+    0xe883_28f4, // legwear
+    0x0070_9f57, // footwear
+    0x6bf6_6a42, // eyepatch
+    0xa902_11c3, // visors
+    0xb448_9362, // tapes (X-pasties)
+];
+
+/// Clothing slots that cover the chest (so `LUCIA_NIPPLES` is not needed when one is present).
+#[rustfmt::skip]
+const NPC_CHEST_COVERING_SLOTS: &[u32] = &[
+    0xb717_4333, 0x3f50_f104, 0x1b3e_549c, 0x70d4_be6a, 0xb82d_0dba, 0xac64_1c9a, 0x690f_fee0,
+    0x96b7_9275, 0xe067_789f, 0xac82_ad6b, 0xa292_6f9b, 0x8024_7d56, 0xa90a_e93c, 0xbcfe_ad6c,
+    0xf2a8_5059, 0xe06d_30ce, 0x485e_e834, 0x1f46_faee, 0x1b2a_e76c, 0xa997_270c, 0x3459_6ce1,
+    0xb26e_035d, 0x1fa3_2872, 0xb6db_b95b, 0x70dd_e480, 0x0129_0b85,
+];
+
+fn is_npc_clothing_slot(slot: u32) -> bool {
+    CLOTHING_SLOTS.contains(&slot) || NPC_EXTRA_CLOTHING_SLOTS.contains(&slot)
+}
+
+fn is_npc_chest_covering_slot(slot: u32) -> bool {
+    NPC_CHEST_COVERING_SLOTS.contains(&slot)
+}
+
+// --- Global state ---
+static BASE: AtomicUsize = AtomicUsize::new(0);
+#[unsafe(no_mangle)]
+static MANDY_ORIG_LOCK: AtomicUsize = AtomicUsize::new(0);
+#[unsafe(no_mangle)]
+static MANDY_NATIVES_LOCK: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+static LUCIA_RECORD: AtomicUsize = AtomicUsize::new(0);
+static LUCIA_NUMBER: AtomicUsize = AtomicUsize::new(NO_MODEL as usize);
+static LUCIA_OWN_LOOK: AtomicUsize = AtomicUsize::new(0);
+static MANDY_RECORD: AtomicUsize = AtomicUsize::new(0);
+static MANDY_NUMBER: AtomicUsize = AtomicUsize::new(NO_MODEL as usize);
+static MANDY_LOOK: AtomicUsize = AtomicUsize::new(0);
+static MANDY_FILED: AtomicUsize = AtomicUsize::new(0);
+static READY: AtomicBool = AtomicBool::new(false);
+static BUSY: AtomicBool = AtomicBool::new(false);
+static MANDY_LOADED: AtomicBool = AtomicBool::new(false);
+static MANDY_NUDE_PACK_REQ: AtomicBool = AtomicBool::new(false);
+static MANDY_NUDE_PACK_ASKED: AtomicBool = AtomicBool::new(false);
+static STAND_IN_ASKED: AtomicBool = AtomicBool::new(false);
+
+static HAS_WORK: AtomicBool = AtomicBool::new(false);
+static HAS_STORY: AtomicBool = AtomicBool::new(false);
+static HAS_NPC_WORK: AtomicBool = AtomicBool::new(false);
+static HAS_NPC_STORY: AtomicBool = AtomicBool::new(false);
+static IN_FRAME_TICK: AtomicBool = AtomicBool::new(false);
+static FRAME_TICKS: AtomicU64 = AtomicU64::new(0);
+static LAST_RESOLVE_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_SCRIPT_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_STORY_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_WATCHDOG_MS: AtomicU64 = AtomicU64::new(0);
+static GEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+static WEARS_LAST: Mutex<Option<((u64, [u8; 12], u8, u32), Instant)>> = Mutex::new(None);
+const WEARS_RUN: Duration = Duration::from_millis(1000);
+
+type Pieces = Vec<(u32, u32)>;
+static PIECES_SEEN: Mutex<Vec<((u32, u32), Pieces)>> = Mutex::new(Vec::new());
+static ASKED_LOOKS: Mutex<Vec<((u32, u32, u32), usize)>> = Mutex::new(Vec::new());
+static LUCIA_PEDS: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+static MANDY_PEDS: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+
+#[derive(Clone)]
+struct StoryTarget {
+    epoch: u64,
+    id: u32,
+    filed: u32,
+    look_ptr: usize,
+    raw_pieces: Option<Pieces>,
+    clothing: Option<Vec<(u32, u32, u32)>>, // (item, variant, slot)
+    captured_ms: u64,
+}
+
+#[derive(Clone, Copy)]
+struct ApplyStatus {
+    epoch: u64,
+    done: bool,
+    attempts: u32,
+    recoveries: u32,
+    last_attempt_ms: u64,
+}
+
+static LATEST_STORY: Mutex<Option<StoryTarget>> = Mutex::new(None);
+static PED_TARGETS: Mutex<Vec<(usize, StoryTarget)>> = Mutex::new(Vec::new());
+static PED_STATUS: Mutex<Vec<(usize, ApplyStatus)>> = Mutex::new(Vec::new());
+
+// Reverse NPC Outfit Preserver state (Mandy's mission/scene clothing transferred onto NPC Lucia).
+static NPC_LATEST_STORY: Mutex<Option<StoryTarget>> = Mutex::new(None);
+static NPC_PED_TARGETS: Mutex<Vec<(usize, StoryTarget)>> = Mutex::new(Vec::new());
+static NPC_PED_STATUS: Mutex<Vec<(usize, ApplyStatus)>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static IN_SCRIPT_TICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[derive(Clone, Copy)]
+struct WornPiece {
+    item: u32,
+    variant: u32,
+    slot: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Step {
+    item: u32,
+    variant: u32,
+    add: bool,
+}
+
+// --- Native lock detour stub (executes script_tick on game script threads) ---
+unsafe extern "C" {
+    fn mandy_lock_stub();
+}
+
+std::arch::global_asm!(
+    ".globl mandy_lock_stub",
+    ".p2align 4",
+    "mandy_lock_stub:",
+    "cmp rcx, qword ptr [rip + MANDY_NATIVES_LOCK]",
+    "jne 2f",
+    "push rcx",
+    "push rdx",
+    "push r8",
+    "push r9",
+    "push rax",
+    "push r10",
+    "push r11",
+    "sub rsp, 0x60",
+    "movups [rsp + 0x20], xmm0",
+    "movups [rsp + 0x30], xmm1",
+    "movups [rsp + 0x40], xmm2",
+    "movups [rsp + 0x50], xmm3",
+    "call {tick}",
+    "movups xmm0, [rsp + 0x20]",
+    "movups xmm1, [rsp + 0x30]",
+    "movups xmm2, [rsp + 0x40]",
+    "movups xmm3, [rsp + 0x50]",
+    "add rsp, 0x60",
+    "pop r11",
+    "pop r10",
+    "pop rax",
+    "pop r9",
+    "pop r8",
+    "pop rdx",
+    "pop rcx",
+    "2:",
+    "jmp qword ptr [rip + MANDY_ORIG_LOCK]",
+    tick = sym script_tick,
+);
+
+fn at(rva: usize) -> usize {
+    BASE.load(Ordering::Relaxed) + rva
+}
+
+#[derive(Clone, Copy)]
+struct Model {
+    number: u32,
+    record: usize,
+}
+
+fn record_of(number: u32) -> Option<usize> {
+    if number == NO_MODEL {
+        return None;
+    }
+    let in_use = mem::u64(at(IN_USE))? as usize;
+    if mem::u8(in_use + (number >> 3) as usize)? >> (number & 7) & 1 == 0 {
+        return None;
+    }
+    let records = mem::u64(at(RECORDS))? as usize;
+    let stride = mem::u32(at(STRIDE))? as usize;
+    if records == 0 {
+        return None;
+    }
+    let record = mem::u64(records + number as usize * stride)? as usize;
+    (record != 0).then_some(record)
+}
+
+fn lookup(key: u64) -> Option<Model> {
+    let buckets = u64::from(mem::u32(at(MAP_COUNT))?);
+    if key == 0 || buckets == 0 {
+        return None;
+    }
+    let bucket = at(MAP_BUCKETS) + (key % buckets) as usize * BUCKET;
+    let entries = (mem::u32(bucket + 4)? as usize).min(1 << 20);
+    let (keys, numbers) = (mem::u64(bucket + 8)? as usize, mem::u64(bucket + 0x18)? as usize);
+    let i = (0..entries).find(|&i| mem::u64(keys + i * 8) == Some(key))?;
+    let number = mem::u32(numbers + i * 4)? & NO_MODEL;
+    Some(Model { number, record: record_of(number)? })
+}
+
+type DefaultLook = unsafe extern "C" fn(*mut u8, u32, u32);
+type LoadLook = unsafe extern "C" fn(*mut u8, u32, *const u8, u8);
+
+fn look_of(number: u32, index: usize) -> ([u8; 16], u32) {
+    let mut look = [0u8; 16];
+    let f: DefaultLook = unsafe { std::mem::transmute(at(DEFAULT_LOOK)) };
+    unsafe { f(look.as_mut_ptr(), number, index as u32) };
+    (look, u32::from_le_bytes([look[4], look[5], look[6], look[7]]))
+}
+
+fn ask_files(number: u32, look: usize) {
+    let out: &'static mut [u8; 0x40] = Box::leak(Box::new([0u8; 0x40]));
+    let f: LoadLook = unsafe { std::mem::transmute(at(LOAD_LOOK)) };
+    unsafe { f(out.as_mut_ptr(), number, look as *const u8, 1) };
+}
+
+/// Ensures both Lucia's and Mandy's models are discovered and Mandy's look 0 is loaded.
+fn ensure_ready() -> bool {
+    if READY.load(Ordering::Acquire) {
+        return true;
+    }
+    let Some(lucia) = lookup(LUCIA_KEY) else { return false };
+    let Some(mandy) = lookup(MANDY_KEY) else { return false };
+    if BUSY.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    if !READY.load(Ordering::Acquire) {
+        let lucia_look: &'static mut [u8; 16] = Box::leak(Box::new(look_of(lucia.number, 0).0));
+        LUCIA_OWN_LOOK.store(lucia_look.as_ptr() as usize, Ordering::Relaxed);
+        LUCIA_NUMBER.store(lucia.number as usize, Ordering::Relaxed);
+        LUCIA_RECORD.store(lucia.record, Ordering::Relaxed);
+
+        let filed = mem::u32(mandy.record + RECORD_WARDROBE).unwrap_or(0);
+        let mut count = 0usize;
+        let mut first = 0u32;
+        while filed != 0 && count < MOST_LOOKS {
+            let (l, under) = look_of(mandy.number, count);
+            let id = u32::from_le_bytes([l[0], l[1], l[2], l[3]]);
+            if under != filed || (count > 0 && id == first) {
+                break;
+            }
+            if count == 0 {
+                first = id;
+            }
+            count += 1;
+        }
+        if count > 0 {
+            let (mandy0, _) = look_of(mandy.number, 0);
+            let kept: &'static mut [u8; 16] = Box::leak(Box::new(mandy0));
+            let look_ptr = kept.as_ptr() as usize;
+            MANDY_LOOK.store(look_ptr, Ordering::Relaxed);
+            MANDY_FILED.store(filed as usize, Ordering::Relaxed);
+            MANDY_NUMBER.store(mandy.number as usize, Ordering::Relaxed);
+            MANDY_RECORD.store(mandy.record, Ordering::Relaxed);
+            ask_files(lucia.number, look_ptr);
+            MANDY_LOADED.store(true, Ordering::Relaxed);
+            READY.store(true, Ordering::Release);
+            log::line(format_args!(
+                "ready: Lucia model {} (rec {:#x}) -> Mandy model {} (rec {:#x}, {count} looks, look0={:02x?})",
+                lucia.number,
+                lucia.record,
+                mandy.number,
+                mandy.record,
+                &mandy0[..12]
+            ));
+            ensure_mandy_nude_files();
+        }
+    }
+    BUSY.store(false, Ordering::Release);
+    READY.load(Ordering::Acquire)
+}
+
+/// Requests streaming of `packs.rpf@3a60010` (`MANDY_TONE_MODEL_KEY`) + Lucia's own look 0 on
+/// the next `every_frame_tick` (outside `RVA_NATIVES_LOCK` to avoid lock-order inversion).
+pub(crate) fn ensure_mandy_nude_files() {
+    if !MANDY_NUDE_PACK_ASKED.load(Ordering::Acquire) {
+        MANDY_NUDE_PACK_REQ.store(true, Ordering::Release);
+    }
+}
+
+/// Runs from `every_frame_tick` (outside `RVA_NATIVES_LOCK`) when `MANDY_NUDE_PACK_REQ` is set.
+fn drain_mandy_nude_pack_request() {
+    if !MANDY_NUDE_PACK_REQ.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    if MANDY_NUDE_PACK_ASKED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let lucia_num = LUCIA_NUMBER.load(Ordering::Relaxed) as u32;
+    if lucia_num == NO_MODEL {
+        MANDY_NUDE_PACK_ASKED.store(false, Ordering::Release);
+        MANDY_NUDE_PACK_REQ.store(true, Ordering::Release);
+        return;
+    }
+    let lucia_own = LUCIA_OWN_LOOK.load(Ordering::Relaxed);
+    if lucia_own != 0 {
+        ask_files(lucia_num, lucia_own);
+    }
+    if let Some(tone) = lookup(MANDY_TONE_MODEL_KEY) {
+        let filed = mem::u32(tone.record + RECORD_WARDROBE).unwrap_or(0);
+        let mut count = 0usize;
+        let mut first = 0u32;
+        while count < 64 {
+            let (l, under) = look_of(tone.number, count);
+            let id = u32::from_le_bytes([l[0], l[1], l[2], l[3]]);
+            if (filed != 0 && under != filed) || (count > 0 && id == first) {
+                break;
+            }
+            if count == 0 {
+                first = id;
+            }
+            let kept: &'static mut [u8; 16] = Box::leak(Box::new(l));
+            let ptr = kept.as_ptr() as usize;
+            ask_files(lucia_num, ptr);
+            if tone.number != lucia_num {
+                ask_files(tone.number, ptr);
+            }
+            count += 1;
+        }
+        log::line(format_args!(
+            "mandy_nude: requested Mandy-tone pack (packs.rpf@3a60010, {count} looks) onto lucia={lucia_num} & tone={}",
+            tone.number
+        ));
+    } else {
+        MANDY_NUDE_PACK_ASKED.store(false, Ordering::Release);
+    }
+}
+
+fn has_mandy_body(pieces: &[(u32, u32)]) -> bool {
+    let has = |id: u32| pieces.iter().any(|&(c, _)| c == id);
+    has(MANDY_BODY_UPPERS) && has(MANDY_BODY_LOWERS) && has(MANDY_HEAD)
+}
+
+fn has_lucia_body(pieces: &[(u32, u32)]) -> bool {
+    pieces.iter().any(|&(c, _)| LUCIA_BODY.contains(&c))
+}
+
+/// Calls the game's look composer (under `RVA_COMPOSER_LOCK`) to enumerate `(item, variant)` pairs.
+/// Must NOT be called while holding `RVA_NATIVES_LOCK`.
+fn look_pieces(asked: u64) -> Option<Pieces> {
+    let (Some(id), Some(filed)) = (mem::u32(asked as usize), mem::u32(asked as usize + 4)) else {
+        return None;
+    };
+    if let Ok(seen) = PIECES_SEEN.lock() {
+        if let Some((_, pieces)) = seen.iter().find(|s| s.0 == (id, filed)) {
+            return Some(pieces.clone());
+        }
+    }
+    type Alloc = unsafe extern "C" fn(*mut u32, *mut u8, u8);
+    type OnState = unsafe extern "C" fn(u32);
+    type AddLook = unsafe extern "C" fn(u32, *const u8, u8, u32) -> u8;
+    type Get = unsafe extern "C" fn(u32) -> u64;
+    type Lock = unsafe extern "C" fn(usize);
+
+    let (alloc, release, clear, add_look, get, lock, unlock): (Alloc, OnState, OnState, AddLook, Get, Lock, Lock) = unsafe {
+        (
+            std::mem::transmute(at(RVA_REQ_ALLOC)),
+            std::mem::transmute(at(RVA_REQ_RELEASE)),
+            std::mem::transmute(at(RVA_REQ_CLEAR)),
+            std::mem::transmute(at(RVA_REQ_ADD_LOOK)),
+            std::mem::transmute(at(RVA_REQ_GET)),
+            std::mem::transmute(at(RVA_LOCK)),
+            std::mem::transmute(at(RVA_UNLOCK)),
+        )
+    };
+    let the_lock = at(RVA_COMPOSER_LOCK);
+    let (mut state, mut reused) = (0u32, 0u8);
+    let mut pieces: Option<Pieces> = None;
+    unsafe {
+        lock(the_lock);
+        alloc(&mut state, &mut reused, 1);
+        if state != 0 && state != u32::MAX {
+            clear(state);
+            add_look(state, asked as *const u8, 0, 0);
+            let entry = get(state) as usize;
+            if entry >= 0x1_0000 {
+                if let (Some(count), Some(pairs)) = (mem::u32(entry + 0x4c).filter(|n| *n <= 128), mem::u64(entry + 0x50)) {
+                    pieces = (0..count as usize)
+                        .map(|i| Some((mem::u32(pairs as usize + i * 8)?, mem::u32(pairs as usize + i * 8 + 4)?)))
+                        .collect();
+                }
+            }
+            clear(state);
+            release(state);
+        }
+        unlock(the_lock);
+    }
+    if let Some(ref p) = pieces {
+        if !p.is_empty() {
+            if let Ok(mut seen) = PIECES_SEEN.lock() {
+                if seen.len() < 4096 {
+                    seen.push(((id, filed), p.clone()));
+                }
+            }
+        }
+    }
+    pieces
+}
+
+fn item_def_ptr(item: u32) -> usize {
+    let f: extern "win64" fn(u8, u32) -> usize = unsafe { std::mem::transmute(at(RVA_ITEM_DEF)) };
+    f(0, item)
+}
+
+fn item_def_slot(item: u32) -> Option<u32> {
+    let def = item_def_ptr(item);
+    if def < 0x1_0000 {
+        return None;
+    }
+    mem::u32(def + 0x18)
+}
+
+fn item_def_exists(item: u32) -> bool {
+    item_def_ptr(item) >= 0x1_0000
+}
+
+fn is_clothing_piece_for(item: u32, slot: u32, excluded_body: &[u32], allow_npc_extra: bool) -> bool {
+    if excluded_body.contains(&item) {
+        return false;
+    }
+    if allow_npc_extra && NPC_EXTRA_CLOTHING_SLOTS.contains(&slot) {
+        return true;
+    }
+    CLOTHING_SLOTS.contains(&slot) || KNOWN_EXTRA_CLOTHING.contains(&item)
+}
+
+/// Persists a 16-byte copy of a captured look (deduplicated by `(model_num, id, filed)`) and asks
+/// the game to stream its files for `model_num` so its clothing `ItemDef`s remain loaded.
+fn persist_and_ask_look_for_model(model_num: u32, orig_appearance: u64, id: u32, filed: u32) -> usize {
+    let mut raw = [0u8; 16];
+    let _ = mem::bytes(orig_appearance as usize, &mut raw[..12]);
+    if let Ok(mut asked) = ASKED_LOOKS.lock() {
+        if let Some(&(_, ptr)) = asked.iter().find(|&&(k, _)| k == (model_num, id, filed)) {
+            return ptr;
+        }
+        let leaked: &'static mut [u8; 16] = Box::leak(Box::new(raw));
+        let ptr = leaked.as_ptr() as usize;
+        if asked.len() < 256 {
+            asked.push(((model_num, id, filed), ptr));
+        }
+        drop(asked);
+        if model_num != NO_MODEL {
+            ask_files(model_num, ptr);
+        }
+        return ptr;
+    }
+    let leaked: &'static mut [u8; 16] = Box::leak(Box::new(raw));
+    let ptr = leaked.as_ptr() as usize;
+    if model_num != NO_MODEL {
+        ask_files(model_num, ptr);
+    }
+    ptr
+}
+
+/// Reuses already-resolved clothing pieces if `(id, filed)` was seen before, avoiding re-resolve latency.
+fn cached_clothing_in(
+    latest_mtx: &Mutex<Option<StoryTarget>>,
+    targets_mtx: &Mutex<Vec<(usize, StoryTarget)>>,
+    id: u32,
+    filed: u32,
+) -> Option<Vec<(u32, u32, u32)>> {
+    if let Ok(latest) = latest_mtx.lock() {
+        if let Some(ref t) = *latest {
+            if t.id == id && t.filed == filed {
+                if let Some(ref c) = t.clothing {
+                    return Some(c.clone());
+                }
+            }
+        }
+    }
+    if let Ok(map) = targets_mtx.lock() {
+        for (_, t) in map.iter() {
+            if t.id == id && t.filed == filed {
+                if let Some(ref c) = t.clothing {
+                    return Some(c.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resets apply completion state for `ped` (or all tracked peds when `ped == 0`) so story clothes re-apply.
+fn rearm_status_in(status_mtx: &Mutex<Vec<(usize, ApplyStatus)>>, ped: usize) {
+    if let Ok(mut st) = status_mtx.lock() {
+        if ped == 0 {
+            for (_, s) in st.iter_mut() {
+                s.done = false;
+                s.attempts = 0;
+            }
+        } else if let Some((_, s)) = st.iter_mut().find(|(p, _)| *p == ped) {
+            s.done = false;
+            s.attempts = 0;
+        }
+    }
+}
+
+/// Records a captured Lucia story/mission look (e.g. prison jumpsuit) to be applied onto Mandy's body.
+/// ALWAYS advances `epoch` and re-arms apply state because the caller is about to replace `regs.rdx`
+/// with `MANDY_LOOK`, which resets the ped back to Mandy's default clothes even when `(id, filed)`
+/// matches the previous look.
+fn capture_story_look(ped: usize, orig_appearance: u64, pre_pieces: Option<Pieces>) {
+    let id = mem::u32(orig_appearance as usize).unwrap_or(0);
+    let filed = mem::u32(orig_appearance as usize + 4).unwrap_or(0);
+    let kind = mem::u32(orig_appearance as usize + 8).unwrap_or(0);
+    let lucia_num = LUCIA_NUMBER.load(Ordering::Relaxed) as u32;
+    let look_ptr = persist_and_ask_look_for_model(lucia_num, orig_appearance, id, filed);
+    let cached_clothing = cached_clothing_in(&LATEST_STORY, &PED_TARGETS, id, filed);
+    let raw_pieces = pre_pieces
+        .filter(|p| !p.is_empty())
+        .or_else(|| look_pieces(orig_appearance).filter(|p| !p.is_empty()));
+    let now = log::ms();
+
+    let epoch = GEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let cached_len = cached_clothing.as_ref().map_or(0, |c| c.len());
+    let target = StoryTarget {
+        epoch,
+        id,
+        filed,
+        look_ptr,
+        raw_pieces,
+        clothing: cached_clothing,
+        captured_ms: now,
+    };
+
+    if ped != 0 {
+        if let Ok(mut map) = PED_TARGETS.lock() {
+            if let Some(slot) = map.iter_mut().find(|(p, _)| *p == ped) {
+                slot.1 = target.clone();
+            } else {
+                if map.len() >= 16 {
+                    map.remove(0);
+                }
+                map.push((ped, target.clone()));
+            }
+        }
+    }
+    if let Ok(mut latest) = LATEST_STORY.lock() {
+        *latest = Some(target.clone());
+    }
+    rearm_status_in(&PED_STATUS, ped);
+    log::line(format_args!(
+        "story-look captured (epoch={epoch} ped={ped:#x} id={id:#010x} filed={filed:#010x} kind={kind:#x} initial_pieces={} cached_clothing={cached_len})",
+        target.raw_pieces.as_ref().map_or(0, |p| p.len())
+    ));
+    HAS_STORY.store(true, Ordering::Release);
+    HAS_WORK.store(true, Ordering::Release);
+}
+
+/// Reverse NPC Outfit Preserver: captures an NPC Mandy scene/mission look (e.g. Pipeworks)
+/// so its wearable clothing pieces are applied onto NPC Lucia's body.
+fn capture_npc_story_look(ped: usize, orig_appearance: u64, pre_pieces: Option<Pieces>) {
+    let id = mem::u32(orig_appearance as usize).unwrap_or(0);
+    let filed = mem::u32(orig_appearance as usize + 4).unwrap_or(0);
+    let kind = mem::u32(orig_appearance as usize + 8).unwrap_or(0);
+    let mandy_num = MANDY_NUMBER.load(Ordering::Relaxed) as u32;
+    let look_ptr = persist_and_ask_look_for_model(mandy_num, orig_appearance, id, filed);
+    let cached_clothing = cached_clothing_in(&NPC_LATEST_STORY, &NPC_PED_TARGETS, id, filed);
+    let raw_pieces = pre_pieces
+        .filter(|p| !p.is_empty())
+        .or_else(|| look_pieces(orig_appearance).filter(|p| !p.is_empty()));
+    let now = log::ms();
+
+    let epoch = GEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let cached_len = cached_clothing.as_ref().map_or(0, |c| c.len());
+    let target = StoryTarget {
+        epoch,
+        id,
+        filed,
+        look_ptr,
+        raw_pieces,
+        clothing: cached_clothing,
+        captured_ms: now,
+    };
+
+    if ped != 0 {
+        if let Ok(mut map) = NPC_PED_TARGETS.lock() {
+            if let Some(slot) = map.iter_mut().find(|(p, _)| *p == ped) {
+                slot.1 = target.clone();
+            } else {
+                if map.len() >= 16 {
+                    map.remove(0);
+                }
+                map.push((ped, target.clone()));
+            }
+        }
+    }
+    if let Ok(mut latest) = NPC_LATEST_STORY.lock() {
+        *latest = Some(target.clone());
+    }
+    rearm_status_in(&NPC_PED_STATUS, ped);
+    log::line(format_args!(
+        "npc-story-look captured (epoch={epoch} ped={ped:#x} id={id:#010x} filed={filed:#010x} kind={kind:#x} initial_pieces={} cached_clothing={cached_len})",
+        target.raw_pieces.as_ref().map_or(0, |p| p.len())
+    ));
+    HAS_NPC_STORY.store(true, Ordering::Release);
+    HAS_NPC_WORK.store(true, Ordering::Release);
+}
+
+fn note_mandy_ped(ped: usize, caller_rva: u64) {
+    if ped < 0x1_0000 {
+        return;
+    }
+    let now = log::ms();
+    let mut peds = MANDY_PEDS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = peds.iter_mut().find(|(p, _)| *p == ped) {
+        slot.1 = now;
+    } else {
+        if peds.len() >= 12 {
+            peds.remove(0);
+        }
+        peds.push((ped, now));
+        log::line(format_args!("saw MANDY_MODEL NPC ped {ped:#x} (from +{caller_rva:#x})"));
+    }
+}
+
+fn note_lucia_ped(ped: usize, caller_rva: u64) {
+    if ped < 0x1_0000 {
+        return;
+    }
+    let now = log::ms();
+    let mut peds = LUCIA_PEDS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(slot) = peds.iter_mut().find(|(p, _)| *p == ped) {
+        slot.1 = now;
+    } else {
+        if peds.len() >= 12 {
+            peds.remove(0);
+        }
+        peds.push((ped, now));
+        let is_player = player_ped() == Some(ped);
+        log::line(format_args!("saw LUCIA_MODEL ped {ped:#x} (is_player={is_player}, from +{caller_rva:#x})"));
+    }
+}
+
+/// Decides whether `appearance` should be replaced by Mandy's look (`Some(mandy_look)`), or left
+/// untouched (`None`, e.g. single overlay pieces kind 1, Mandy's own looks, or composed outfits
+/// that already hold Mandy's body without Lucia's body).
+/// Returns `(replacement_look, pre_read_pieces)`.
+fn should_swap_lucia(appearance: u64) -> (Option<u64>, Option<Pieces>) {
+    if appearance < 0x1_0000 || !ensure_ready() {
+        return (None, None);
+    }
+    let Some(filed) = mem::u32(appearance as usize + 4) else {
+        return (None, None);
+    };
+    let kind_byte = mem::u8(appearance as usize + 8).unwrap_or(0) & 0xf;
+    if kind_byte == 1 {
+        // Single overlay piece (e.g. bag/prop): leave untouched.
+        return (None, None);
+    }
+    if filed as usize == MANDY_FILED.load(Ordering::Relaxed) {
+        // Already Mandy's look.
+        return (None, None);
+    }
+    if kind_byte == 3 {
+        let pieces = look_pieces(appearance);
+        if let Some(ref p) = pieces {
+            if has_mandy_body(p) && !has_lucia_body(p) {
+                // Already Mandy wearing her outfit (including our atomic story jumpsuit!).
+                return (None, None);
+            }
+        }
+        return (Some(MANDY_LOOK.load(Ordering::Relaxed) as u64), pieces);
+    }
+    (Some(MANDY_LOOK.load(Ordering::Relaxed) as u64), None)
+}
+
+fn ensure_mandy_files_this_session() {
+    if !MANDY_LOADED.swap(true, Ordering::Relaxed) {
+        let look = MANDY_LOOK.load(Ordering::Relaxed);
+        let lucia_num = LUCIA_NUMBER.load(Ordering::Relaxed) as u32;
+        if look != 0 && lucia_num != NO_MODEL {
+            ask_files(lucia_num, look);
+            log::line(format_args!("new session: re-asked Mandy's look files for Lucia model {lucia_num}"));
+        }
+    }
+}
+
+/// Reverse swap places + Reverse NPC Outfit Preserver:
+/// NPC Mandy (`MANDY_KEY`) wears Lucia's body/face (`LUCIA_OWN_LOOK`) while preserving Mandy's
+/// scene/mission clothing pieces (e.g. Pipeworks / Billy's House outfits) via `capture_npc_story_look`.
+fn swap_npc_mandy(regs: &mut Regs, what: &str, ped: u64) {
+    let own = LUCIA_OWN_LOOK.load(Ordering::Relaxed) as u64;
+    let appearance = regs.rdx;
+    if own == 0 || appearance < 0x1_0000 {
+        return;
+    }
+    let kind = mem::u8(appearance as usize + 8).unwrap_or(0) & 0xf;
+    if kind == 1 {
+        // Single overlay piece (prop/bag): leave untouched.
+        return;
+    }
+    let filed = mem::u32(appearance as usize + 4).unwrap_or(0);
+    let own_filed = mem::u32(own as usize + 4).unwrap_or(0);
+    if filed == own_filed {
+        // Game directly re-applied Lucia's own look onto NPC Mandy: re-arm active NPC clothing if any.
+        if ped != 0 && HAS_NPC_STORY.load(Ordering::Acquire) {
+            rearm_status_in(&NPC_PED_STATUS, ped as usize);
+            HAS_NPC_WORK.store(true, Ordering::Release);
+        }
+        return;
+    }
+    let mut pre_pieces: Option<Pieces> = None;
+    if kind == 3 {
+        let pieces = look_pieces(appearance);
+        if let Some(ref p) = pieces {
+            if has_lucia_body(p) && !has_mandy_body(p) {
+                // Already NPC Lucia wearing her preserved outfit.
+                return;
+            }
+        }
+        pre_pieces = pieces;
+    } else if kind != 4 {
+        return;
+    }
+    if !STAND_IN_ASKED.swap(true, Ordering::Relaxed) {
+        let mandy_num = MANDY_NUMBER.load(Ordering::Relaxed) as u32;
+        if mandy_num != NO_MODEL {
+            ask_files(mandy_num, own as usize);
+            log::line(format_args!("swap_places: asked Lucia's look files for NPC Mandy model {mandy_num}"));
+        }
+    }
+    capture_npc_story_look(ped as usize, appearance, pre_pieces);
+    log::line(format_args!("swap_places: NPC Mandy {what} as Lucia w/ outfit preserver (ped={ped:#x})"));
+    regs.rdx = own;
+}
+
+// --- Game hooks ---
+
+unsafe extern "C" fn outfit_entered(regs: *mut Regs) {
+    let regs = unsafe { &mut *regs };
+    if regs.rcx < 0x1_0000 {
+        return;
+    }
+    let _ = ensure_ready();
+    let Some(record) = mem::u64(regs.rcx as usize + 0x20) else {
+        return;
+    };
+    let lucia_rec = LUCIA_RECORD.load(Ordering::Relaxed) as u64;
+    let mandy_rec = MANDY_RECORD.load(Ordering::Relaxed) as u64;
+    if lucia_rec != 0 && record == lucia_rec {
+        let ped = regs.rcx as usize;
+        note_lucia_ped(ped, regs.ret.wrapping_sub(BASE.load(Ordering::Relaxed) as u64));
+        let (swap_to, pre_pieces) = should_swap_lucia(regs.rdx);
+        if let Some(mandy_look) = swap_to {
+            ensure_mandy_files_this_session();
+            let orig = regs.rdx;
+            capture_story_look(ped, orig, pre_pieces);
+            regs.rdx = mandy_look;
+        } else if regs.rdx >= 0x1_0000
+            && HAS_STORY.load(Ordering::Acquire)
+            && mem::u32(regs.rdx as usize + 4).map(|f| f as usize) == Some(MANDY_FILED.load(Ordering::Relaxed))
+        {
+            // Game directly re-applied Mandy's default look (e.g. cutscene re-dress); re-arm story outfit.
+            rearm_status_in(&PED_STATUS, ped);
+            HAS_WORK.store(true, Ordering::Release);
+            log::line(format_args!("mandy-look re-applied on ped={ped:#x}; re-arming active story outfit"));
+        }
+    } else if mandy_rec != 0 && record == mandy_rec {
+        let ped = regs.rcx;
+        note_mandy_ped(ped as usize, regs.ret.wrapping_sub(BASE.load(Ordering::Relaxed) as u64));
+        swap_npc_mandy(regs, "dressed", ped);
+    }
+}
+
+unsafe extern "C" fn build_entered(regs: *mut Regs) {
+    let regs = unsafe { &mut *regs };
+    let _ = ensure_ready();
+    let number = (regs.rcx as u32 & NO_MODEL) as usize;
+    let lucia_num = LUCIA_NUMBER.load(Ordering::Relaxed);
+    let mandy_num = MANDY_NUMBER.load(Ordering::Relaxed);
+    if lucia_num != NO_MODEL as usize && number == lucia_num {
+        let (swap_to, pre_pieces) = should_swap_lucia(regs.rdx);
+        if let Some(mandy_look) = swap_to {
+            ensure_mandy_files_this_session();
+            let orig = regs.rdx;
+            capture_story_look(0, orig, pre_pieces);
+            regs.rdx = mandy_look;
+        }
+    } else if mandy_num != NO_MODEL as usize && number == mandy_num {
+        swap_npc_mandy(regs, "built", 0);
+    }
+}
+
+unsafe extern "C" fn dress_called(regs: *mut Regs) {
+    let regs = unsafe { &mut *regs };
+    regs.rax = 0;
+    if regs.rcx < 0x1_0000 {
+        return;
+    }
+    let lucia_rec = LUCIA_RECORD.load(Ordering::Relaxed) as u64;
+    if lucia_rec == 0 || mem::u64(regs.rcx as usize + 0x20) != Some(lucia_rec) {
+        return;
+    }
+    if should_swap_lucia(regs.rdx).0.is_none() {
+        return;
+    }
+    let mut look = [0u8; 12];
+    if !mem::bytes(regs.rdx as usize, &mut look) {
+        return;
+    }
+    let composed = look[8] & 0xf == 3;
+    let asked = (regs.rcx, look, regs.r8 as u8, regs.r9 as u32);
+    let now = Instant::now();
+    let Ok(mut last) = WEARS_LAST.lock() else {
+        return;
+    };
+    if let Some((before, when)) = last.as_ref() {
+        if !composed && *before == asked && now.duration_since(*when) < WEARS_RUN {
+            regs.rax = 1;
+        }
+    }
+    *last = Some((asked, now));
+}
+
+unsafe extern "C" fn create_entered(_regs: *mut Regs) {
+    if IN_FRAME_TICK.load(Ordering::Relaxed) {
+        return;
+    }
+    if ensure_ready() {
+        let lucia_num = LUCIA_NUMBER.load(Ordering::Relaxed) as u32;
+        let mandy_look = MANDY_LOOK.load(Ordering::Relaxed);
+        if mandy_look != 0 {
+            ask_files(lucia_num, mandy_look);
+            log::line(format_args!("session start: asked Mandy's look files for Lucia model {lucia_num}"));
+        }
+        MANDY_LOADED.store(false, Ordering::Relaxed);
+        MANDY_NUDE_PACK_ASKED.store(false, Ordering::Relaxed);
+        STAND_IN_ASKED.store(false, Ordering::Relaxed);
+        ensure_mandy_nude_files();
+        let mandy_num = MANDY_NUMBER.load(Ordering::Relaxed) as u32;
+        let own = LUCIA_OWN_LOOK.load(Ordering::Relaxed);
+        if mandy_num != NO_MODEL && own != 0 {
+            ask_files(mandy_num, own);
+            STAND_IN_ASKED.store(true, Ordering::Relaxed);
+        }
+    }
+    crate::mandy_muscle::reset_session();
+    crate::mandy_hair::reset_session();
+    crate::undress::reset_session();
+    if let Ok(mut last) = WEARS_LAST.lock() {
+        *last = None;
+    }
+    if let Ok(mut seen) = PIECES_SEEN.lock() {
+        seen.clear();
+    }
+    if let Ok(mut peds) = LUCIA_PEDS.lock() {
+        peds.clear();
+    }
+    if let Ok(mut peds) = MANDY_PEDS.lock() {
+        peds.clear();
+    }
+    if let Ok(mut targets) = PED_TARGETS.lock() {
+        targets.clear();
+    }
+    if let Ok(mut status) = PED_STATUS.lock() {
+        status.clear();
+    }
+    if let Ok(mut latest) = LATEST_STORY.lock() {
+        *latest = None;
+    }
+    if let Ok(mut targets) = NPC_PED_TARGETS.lock() {
+        targets.clear();
+    }
+    if let Ok(mut status) = NPC_PED_STATUS.lock() {
+        status.clear();
+    }
+    if let Ok(mut latest) = NPC_LATEST_STORY.lock() {
+        *latest = None;
+    }
+    HAS_STORY.store(false, Ordering::Release);
+    HAS_WORK.store(false, Ordering::Release);
+    HAS_NPC_STORY.store(false, Ordering::Release);
+    HAS_NPC_WORK.store(false, Ordering::Release);
+}
+
+/// Resolves a single `StoryTarget`'s pieces and clothing allowlist (called outside `RVA_NATIVES_LOCK`).
+fn resolve_one_target(t: &mut StoryTarget, now: u64, excluded_body: &[u32], allow_npc_extra: bool, tag: &str) {
+    if t.clothing.is_some() {
+        return;
+    }
+    if t.raw_pieces.is_none() {
+        if let Some(p) = look_pieces(t.look_ptr as u64) {
+            if !p.is_empty() {
+                t.raw_pieces = Some(p);
+            }
+        }
+    }
+    let Some(ref raw) = t.raw_pieces else {
+        return;
+    };
+    let mut missing = 0usize;
+    let mut kept = Vec::new();
+    let mut summary = Vec::new();
+    for &(item, variant) in raw {
+        if excluded_body.contains(&item) {
+            summary.push(format!("{item:08x}:{variant:08x}[BODY->skip]"));
+            continue;
+        }
+        match item_def_slot(item) {
+            None => {
+                missing += 1;
+            }
+            Some(slot) => {
+                if is_clothing_piece_for(item, slot, excluded_body, allow_npc_extra) {
+                    kept.push((item, variant, slot));
+                    summary.push(format!("{item:08x}:{variant:08x}[slot={slot:08x}->KEEP]"));
+                } else {
+                    summary.push(format!("{item:08x}:{variant:08x}[slot={slot:08x}->skip]"));
+                }
+            }
+        }
+    }
+    if missing > 0 && now.saturating_sub(t.captured_ms) < 3500 {
+        return;
+    }
+    log::line(format_args!(
+        "{tag} resolved (epoch={} id={:#010x} filed={:#010x} total={} kept={} missing={}): {}",
+        t.epoch,
+        t.id,
+        t.filed,
+        raw.len(),
+        kept.len(),
+        missing,
+        summary.join(" ")
+    ));
+    t.clothing = Some(kept);
+}
+
+/// Every-frame hook (outside `RVA_NATIVES_LOCK`): safely calls `look_pieces` + `item_def_slot`
+/// to resolve captured story looks once their files finish streaming.
+unsafe extern "C" fn every_frame_tick(_regs: *mut Regs) {
+    if FRAME_TICKS.fetch_add(1, Ordering::Relaxed) == 0 {
+        log::line(format_args!("every-frame hook running"));
+    }
+    if IN_FRAME_TICK.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    drain_mandy_nude_pack_request();
+    let need_protag = HAS_WORK.load(Ordering::Acquire);
+    let need_npc = HAS_NPC_WORK.load(Ordering::Acquire);
+    if need_protag || need_npc {
+        let now = log::ms();
+        if now.saturating_sub(LAST_RESOLVE_MS.load(Ordering::Relaxed)) >= 100 {
+            LAST_RESOLVE_MS.store(now, Ordering::Relaxed);
+            if need_protag {
+                if let Ok(mut latest) = LATEST_STORY.lock() {
+                    if let Some(ref mut t) = *latest {
+                        resolve_one_target(t, now, &LUCIA_BODY, false, "story-look");
+                    }
+                }
+                if let Ok(mut targets) = PED_TARGETS.lock() {
+                    for (_, t) in targets.iter_mut() {
+                        resolve_one_target(t, now, &LUCIA_BODY, false, "story-look");
+                    }
+                }
+            }
+            if need_npc {
+                if let Ok(mut latest) = NPC_LATEST_STORY.lock() {
+                    if let Some(ref mut t) = *latest {
+                        resolve_one_target(t, now, &MANDY_BODY, true, "npc-story-look");
+                    }
+                }
+                if let Ok(mut targets) = NPC_PED_TARGETS.lock() {
+                    for (_, t) in targets.iter_mut() {
+                        resolve_one_target(t, now, &MANDY_BODY, true, "npc-story-look");
+                    }
+                }
+            }
+        }
+    }
+    IN_FRAME_TICK.store(false, Ordering::Release);
+}
+
+// --- Script-thread atomic story-outfit applier ---
+
+pub(crate) fn player_ped() -> Option<usize> {
+    mem::read::<usize>(at(RVA_PLAYER_PED)).filter(|&p| p >= 0x1_0000)
+}
+
+pub(crate) fn on_lucias_model(ped: usize) -> bool {
+    mem::read::<usize>(ped + 0x20).and_then(|a| mem::read::<u64>(a + 0x60)) == Some(LUCIA_KEY)
+}
+
+fn on_mandys_model(ped: usize) -> bool {
+    mem::read::<usize>(ped + 0x20).and_then(|a| mem::read::<u64>(a + 0x60)) == Some(MANDY_KEY)
+}
+
+fn find_live_peds_with_record(expected_record: u64) -> Vec<usize> {
+    let mut out = Vec::new();
+    let b = BASE.load(Ordering::Relaxed);
+    if b == 0 || expected_record < 0x1_0000 {
+        return out;
+    }
+    let Some(pool) = mem::read::<usize>(b + RVA_PED_POOL).filter(|&p| p >= 0x1_0000) else {
+        return out;
+    };
+    let (Some(pool_base), Some(stride), Some(capacity), Some(pool_flags), Some(active_mask)) = (
+        mem::read::<usize>(pool),
+        mem::read::<u32>(pool + 0x08),
+        mem::read::<u32>(pool + 0x0C),
+        mem::read::<usize>(pool + 0x28),
+        mem::read::<u32>(pool + 0x30),
+    ) else {
+        return out;
+    };
+    let stride = stride as usize;
+    let cap = (capacity as usize).min(4096);
+    if pool_base < 0x1_0000 || stride == 0 || pool_flags < 0x1_0000 || cap == 0 {
+        return out;
+    }
+    let pp = player_ped();
+    let get_comp: extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(b + RVA_GET_PED_COMP) };
+    for idx in 0..cap {
+        let Some(slot_word) = mem::read::<u32>(pool_flags + idx * 4) else {
+            break;
+        };
+        if (slot_word & active_mask) != active_mask {
+            continue;
+        }
+        let ped = pool_base + idx * stride;
+        if Some(ped) == pp {
+            continue;
+        }
+        if mem::read::<u64>(ped + 0x20) != Some(expected_record) {
+            continue;
+        }
+        let Some(handle) = mem::read::<u32>(ped + 0x9C) else {
+            continue;
+        };
+        if (handle & 0x3E_0000) != 0x6_0000 {
+            continue;
+        }
+        if get_comp(handle) >= 0x1_0000 {
+            out.push(ped);
+        }
+    }
+    out
+}
+
+fn target_mandy_peds(now: u64) -> Vec<usize> {
+    let mut out = Vec::new();
+    let get_comp: extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(at(RVA_GET_PED_COMP)) };
+    let mut peds = MANDY_PEDS.lock().unwrap_or_else(|e| e.into_inner());
+    peds.retain(|&(p, t)| {
+        if now.saturating_sub(t) > 180_000 {
+            return false;
+        }
+        if !on_mandys_model(p) {
+            return false;
+        }
+        let Some(h) = mem::read::<u32>(p + 0x9C) else { return false };
+        if (h & 0x3E_0000) != 0x6_0000 {
+            return false;
+        }
+        if get_comp(h) < 0x1_0000 {
+            return false;
+        }
+        if !out.contains(&p) {
+            out.push(p);
+        }
+        true
+    });
+    drop(peds);
+    // Also scan the live ped pool for MANDY_RECORD so NPCs built via BUILD_PED (ped == 0) are always found.
+    let mandy_rec = MANDY_RECORD.load(Ordering::Relaxed) as u64;
+    if mandy_rec >= 0x1_0000 {
+        for p in find_live_peds_with_record(mandy_rec) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn item_def_exists_pub(item: u32) -> bool {
+    item_def_exists(item)
+}
+
+pub(crate) fn apply_pieces_atomic_pub(ped: usize, raw: &[(u32, u32, bool)]) -> Result<(), u8> {
+    let steps: Vec<Step> = raw.iter().map(|&(item, variant, add)| Step { item, variant, add }).collect();
+    let res = put_pieces_atomic(ped, &steps);
+    if let Err(4) = res {
+        for s in &steps {
+            put_piece(ped, s.item, s.variant, s.add);
+        }
+        return Ok(());
+    }
+    res
+}
+
+fn target_lucia_peds(now: u64) -> Vec<usize> {
+    let mut out = Vec::new();
+    if let Some(p) = player_ped() {
+        if on_lucias_model(p) {
+            out.push(p);
+        }
+    }
+    let get_comp: extern "win64" fn(u32) -> usize = unsafe { std::mem::transmute(at(RVA_GET_PED_COMP)) };
+    let mut peds = LUCIA_PEDS.lock().unwrap_or_else(|e| e.into_inner());
+    peds.retain(|&(p, t)| {
+        if now.saturating_sub(t) > 180_000 {
+            return false;
+        }
+        if !on_lucias_model(p) {
+            return false;
+        }
+        let Some(h) = mem::read::<u32>(p + 0x9C) else { return false };
+        if (h & 0x3E_0000) != 0x6_0000 {
+            return false;
+        }
+        if get_comp(h) < 0x1_0000 {
+            return false;
+        }
+        if !out.contains(&p) {
+            out.push(p);
+        }
+        true
+    });
+    out
+}
+
+fn worn(ped: usize) -> Vec<WornPiece> {
+    let mut out = Vec::new();
+    let Some(handle) = mem::read::<u32>(ped + 0x9C) else { return out };
+    if handle & 0x3E_0000 != 0x6_0000 {
+        return out;
+    }
+    let (Some(mul), Some(table), Some(pool)) = (
+        mem::read::<u32>(at(RVA_COMP_MUL)),
+        mem::read::<usize>(at(RVA_COMP_TABLE)),
+        mem::read::<usize>(at(RVA_COMP_POOL)),
+    ) else {
+        return out;
+    };
+    let idx = ((handle & 0x1_FFFF).wrapping_mul(mul)).wrapping_add(7) as usize;
+    let Some(e) = mem::read::<u16>(table + idx * 2).filter(|&e| e != 0xFFFF) else { return out };
+    let (Some(stride), Some(first)) = (mem::read::<u64>(pool + 0x78), mem::read::<u64>(pool + 0x70)) else {
+        return out;
+    };
+    let v = (e as u64).wrapping_mul(stride).wrapping_add(first) as usize;
+    let count = mem::read::<u32>(v + 0x160).unwrap_or(0).min(400) as usize;
+    for i in 0..count {
+        let Some(page) = mem::read::<usize>(v + 0x168 + (i / 3) * 8) else { break };
+        let Some(item) = mem::read::<usize>(page + (i % 3) * 0x28 + 8) else { continue };
+        if let Some(w) = mem::read::<[u32; 4]>(item) {
+            out.push(WornPiece { item: w[0], variant: w[1], slot: w[3] });
+        }
+    }
+    out
+}
+
+fn put_piece(ped: usize, item: u32, variant: u32, add: bool) {
+    unsafe {
+        let f: extern "win64" fn(usize, *const u32, *const u32, u8) -> u64 = std::mem::transmute(at(RVA_PUT_PIECE));
+        f(ped, &item, &variant, add as u8);
+    }
+}
+
+fn put_pieces_atomic(ped: usize, steps: &[Step]) -> Result<(), u8> {
+    if steps.is_empty() {
+        return Ok(());
+    }
+    let b = BASE.load(Ordering::Relaxed);
+    let Some(ped_handle) = mem::read::<u32>(ped + 0x9C) else { return Err(1) };
+    unsafe {
+        let get_comp: extern "win64" fn(u32) -> usize = std::mem::transmute(b + RVA_GET_PED_COMP);
+        let comp = get_comp(ped_handle);
+        if comp < 0x1_0000 {
+            return Err(2);
+        }
+        let get_flags: extern "win64" fn(u32) -> usize = std::mem::transmute(b + RVA_GET_PED_FLAGS);
+        let fl = get_flags(ped_handle);
+        if fl >= 0x1_0000 {
+            let b94 = mem::read::<u8>(fl + 0x94).unwrap_or(0);
+            let b120 = mem::read::<u8>(fl + 0x120).unwrap_or(0);
+            if (b94 & 0x80) != 0 || (b120 & 0x80) != 0 {
+                return Err(3);
+            }
+        }
+        let use_req: extern "win64" fn(usize) -> u8 = std::mem::transmute(b + RVA_COMP_USE_REQ);
+        if use_req(comp) == 0 {
+            return Err(4);
+        }
+        let get_info: extern "win64" fn(u32) -> usize = std::mem::transmute(b + RVA_GET_REQ_INFO);
+        let info = get_info(ped_handle);
+        if info < 0x1_0000 {
+            return Err(5);
+        }
+        let req_flags = mem::read::<u8>(info + 0x2A).unwrap_or(0);
+
+        let pool = mem::read::<usize>(b + RVA_PED_POOL).unwrap_or(0);
+        if pool < 0x1_0000 {
+            return Err(6);
+        }
+        let (Some(pool_base), Some(pool_stride), Some(pool_flags)) = (
+            mem::read::<usize>(pool),
+            mem::read::<u32>(pool + 0x08),
+            mem::read::<usize>(pool + 0x28),
+        ) else {
+            return Err(6);
+        };
+        if pool_stride == 0 || ped < pool_base || pool_flags < 0x1_0000 {
+            return Err(6);
+        }
+        let idx = (ped - pool_base) / (pool_stride as usize);
+        let Some(slot_word) = mem::read::<u32>(pool_flags + idx * 4) else { return Err(6) };
+        let guid = (slot_word & 0x07FE_0000) | ((idx as u32) & 0x1_FFFF);
+
+        let req_alloc: extern "win64" fn(*mut u32, *mut [u8; 24], u8) = std::mem::transmute(b + RVA_REQ_ALLOC);
+        let req_init: extern "win64" fn(u32) = std::mem::transmute(b + RVA_REQ_INIT);
+        let req_attach: extern "win64" fn(usize, u32) = std::mem::transmute(b + RVA_REQ_ATTACH);
+        let req_remove: extern "win64" fn(u32, u32) = std::mem::transmute(b + RVA_REQ_REMOVE);
+        let req_add: extern "win64" fn(*const [u32; 2], u32, u32, u32) = std::mem::transmute(b + RVA_REQ_ADD);
+        let req_submit: extern "win64" fn(u32, u8, *const [usize; 4], *const [usize; 4]) =
+            std::mem::transmute(b + RVA_REQ_SUBMIT);
+
+        let mut req_id = 0xFFFF_FFFFu32;
+        let mut tmp = [0u8; 24];
+        req_alloc(&mut req_id, &mut tmp, req_flags);
+        if (req_id as u16) == 0xFFFF {
+            return Err(7);
+        }
+        req_init(req_id);
+        req_attach(ped, req_id);
+        for s in steps.iter().filter(|s| !s.add) {
+            req_remove(s.item, req_id);
+        }
+        for s in steps.iter().filter(|s| s.add) {
+            let pair = [s.item, s.variant];
+            req_add(&pair, req_id, 0, 0);
+        }
+
+        let ctx1: [u32; 2] = [guid, req_id];
+        let ctx2: u32 = req_id;
+        let cb1: [usize; 4] = [ctx1.as_ptr() as usize, b + RVA_CB1_INVOKE, b + RVA_CB1_COPY, b + RVA_CB_NOOP];
+        let cb2: [usize; 4] = [(&ctx2 as *const u32) as usize, b + RVA_CB2_INVOKE, b + RVA_CB2_COPY, b + RVA_CB_NOOP];
+        req_submit(req_id, 1, &cb1, &cb2);
+        Ok(())
+    }
+}
+
+extern "C" fn script_tick() {
+    if IN_SCRIPT_TICK.with(|f| f.get()) {
+        return;
+    }
+    let now = log::ms();
+    let undress_redraw = crate::undress::redraw_due();
+    let tick_due = now.saturating_sub(LAST_SCRIPT_MS.load(Ordering::Relaxed)) >= 30;
+    if !undress_redraw && !tick_due {
+        return;
+    }
+    if tick_due {
+        LAST_SCRIPT_MS.store(now, Ordering::Relaxed);
+    }
+    IN_SCRIPT_TICK.with(|f| f.set(true));
+    let orig_lock = MANDY_ORIG_LOCK.load(Ordering::Relaxed);
+    let b = BASE.load(Ordering::Relaxed);
+    if orig_lock != 0 {
+        unsafe {
+            let lock: extern "win64" fn(usize) = std::mem::transmute(orig_lock);
+            let unlock: extern "win64" fn(usize) = std::mem::transmute(b + RVA_UNLOCK);
+            lock(b + RVA_NATIVES_LOCK);
+            crate::undress::tick_locked(now, undress_redraw, tick_due);
+            if tick_due {
+                crate::mandy_hair::tick();
+                crate::mandy_muscle::tick(now);
+                let has_work = HAS_WORK.load(Ordering::Acquire) || HAS_NPC_WORK.load(Ordering::Acquire);
+                let has_story = HAS_STORY.load(Ordering::Acquire) || HAS_NPC_STORY.load(Ordering::Acquire);
+                let story_due = if has_work {
+                    now.saturating_sub(LAST_STORY_MS.load(Ordering::Relaxed)) >= 80
+                } else if has_story {
+                    now.saturating_sub(LAST_WATCHDOG_MS.load(Ordering::Relaxed)) >= 400
+                } else {
+                    false
+                };
+                if story_due {
+                    if has_work {
+                        LAST_STORY_MS.store(now, Ordering::Relaxed);
+                    } else {
+                        LAST_WATCHDOG_MS.store(now, Ordering::Relaxed);
+                    }
+                    if HAS_STORY.load(Ordering::Acquire) || HAS_WORK.load(Ordering::Acquire) {
+                        apply_pending_story_outfits(now);
+                    }
+                    if HAS_NPC_STORY.load(Ordering::Acquire) || HAS_NPC_WORK.load(Ordering::Acquire) {
+                        apply_pending_npc_story_outfits(now);
+                    }
+                }
+            }
+            unlock(b + RVA_NATIVES_LOCK);
+        }
+    }
+    IN_SCRIPT_TICK.with(|f| f.set(false));
+}
+
+fn target_for_ped(ped: usize) -> Option<StoryTarget> {
+    if let Ok(targets) = PED_TARGETS.lock() {
+        if let Some((_, t)) = targets.iter().find(|(p, _)| *p == ped) {
+            return Some(t.clone());
+        }
+    }
+    LATEST_STORY.lock().ok().and_then(|l| l.clone())
+}
+
+fn apply_pending_story_outfits(now: u64) {
+    let peds = target_lucia_peds(now);
+    let player = player_ped();
+    let mut more_work = false;
+
+    if peds.is_empty() {
+        // Keep HAS_WORK alive if a story look was recently captured in BUILD_PED before the ped appeared.
+        if let Ok(latest) = LATEST_STORY.lock() {
+            if latest.as_ref().is_some_and(|t| now.saturating_sub(t.captured_ms) < 10_000) {
+                more_work = true;
+            }
+        }
+        if !more_work {
+            HAS_WORK.store(false, Ordering::Release);
+        }
+        return;
+    }
+
+    for ped in peds {
+        let Some(target) = target_for_ped(ped) else {
+            continue;
+        };
+        let Some(ref clothing) = target.clothing else {
+            // Still waiting for every_frame_tick to resolve look_pieces + item_def_slot.
+            if now.saturating_sub(target.captured_ms) < 10_000 {
+                more_work = true;
+            }
+            continue;
+        };
+        if clothing.is_empty() {
+            continue;
+        }
+
+        // Check per-ped status for this target generation.
+        let mut status = {
+            let mut st = PED_STATUS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, s)) = st.iter_mut().find(|(p, _)| *p == ped) {
+                if s.epoch != target.epoch {
+                    *s = ApplyStatus { epoch: target.epoch, done: false, attempts: 0, recoveries: 0, last_attempt_ms: 0 };
+                }
+                *s
+            } else {
+                let fresh = ApplyStatus { epoch: target.epoch, done: false, attempts: 0, recoveries: 0, last_attempt_ms: 0 };
+                if st.len() >= 16 {
+                    st.remove(0);
+                }
+                st.push((ped, fresh));
+                fresh
+            }
+        };
+
+        let cur = worn(ped);
+        // Wait until Mandy's body is actually worn on this ped before swapping clothes.
+        if !cur.iter().any(|w| w.item == MANDY_BODY_UPPERS) {
+            if !status.done && now.saturating_sub(target.captured_ms) < 10_000 {
+                more_work = true;
+            }
+            continue;
+        }
+
+        // Watchdog: if an async APPLY_OUTFIT(mandy_look) or cutscene reset reverted this ped back to
+        // Mandy's default white tank + gold necklace (or wiped story pieces within 5s of capture),
+        // re-arm and re-apply the captured story outfit!
+        if status.done {
+            let target_wants_mandy_tank = clothing.iter().any(|&(ci, _, _)| ci == MANDY_DEFAULT_TANK);
+            let reverted_to_mandy_default = !target_wants_mandy_tank
+                && cur.iter().any(|w| w.item == MANDY_DEFAULT_TANK)
+                && cur.iter().any(|w| w.item == MANDY_DEFAULT_NECKLACE);
+            let missing_recent = now.saturating_sub(target.captured_ms) < 5_000
+                && clothing.iter().any(|&(ci, cv, slot)| {
+                    !(player == Some(ped) && crate::undress::is_slot_taken(slot))
+                        && item_def_exists(ci)
+                        && !cur.iter().any(|w| w.item == ci && w.variant == cv)
+                });
+            if (reverted_to_mandy_default || missing_recent) && status.recoveries < 8 {
+                let mut st = PED_STATUS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((_, s)) = st.iter_mut().find(|(p, _)| *p == ped) {
+                    s.done = false;
+                    s.attempts = 0;
+                    s.recoveries += 1;
+                    s.last_attempt_ms = 0;
+                    status = *s;
+                }
+                log::line(format_args!(
+                    "story-look revert detected on ped={ped:#x} (epoch={}, default_tank={reverted_to_mandy_default}, recent={missing_recent}, rec={}); re-applying",
+                    target.epoch, status.recoveries
+                ));
+            } else {
+                continue;
+            }
+        }
+        if status.attempts >= 16 {
+            continue;
+        }
+
+        // Build diff: strip conflicting Mandy default clothes, add Lucia's story/mission clothes.
+        let mut steps = Vec::new();
+        for w in &cur {
+            if CLOTHING_SLOTS.contains(&w.slot) && !clothing.iter().any(|&(ci, _, _)| ci == w.item) {
+                steps.push(Step { item: w.item, variant: w.variant, add: false });
+            }
+        }
+        for &(ci, cv, slot) in clothing {
+            if player == Some(ped) && crate::undress::is_slot_taken(slot) {
+                continue;
+            }
+            if !cur.iter().any(|w| w.item == ci && w.variant == cv) && item_def_exists(ci) {
+                steps.push(Step { item: ci, variant: cv, add: true });
+            }
+        }
+
+        if steps.is_empty() {
+            let mut st = PED_STATUS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, s)) = st.iter_mut().find(|(p, _)| *p == ped) {
+                s.done = true;
+            }
+            log::line(format_args!(
+                "story-look active on ped={ped:#x} (is_player={}, epoch={}, {} clothing pieces)",
+                player == Some(ped),
+                target.epoch,
+                clothing.len()
+            ));
+            continue;
+        }
+
+        more_work = true;
+        if now.saturating_sub(status.last_attempt_ms) < 250 {
+            continue;
+        }
+
+        let rm = steps.iter().filter(|s| !s.add).count();
+        let add = steps.iter().filter(|s| s.add).count();
+        let res = put_pieces_atomic(ped, &steps);
+        if let Err(4) = res {
+            for s in &steps {
+                put_piece(ped, s.item, s.variant, s.add);
+            }
+        }
+        {
+            let mut st = PED_STATUS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, s)) = st.iter_mut().find(|(p, _)| *p == ped) {
+                s.attempts += 1;
+                s.last_attempt_ms = now;
+            }
+        }
+        log::line(format_args!(
+            "story-look apply ped={ped:#x} (is_player={}, epoch={}, attempt={}, rm={rm}, add={add}, atomic={res:?})",
+            player == Some(ped),
+            target.epoch,
+            status.attempts + 1
+        ));
+    }
+
+    if !more_work {
+        HAS_WORK.store(false, Ordering::Release);
+    }
+}
+
+fn npc_target_for_ped(ped: usize) -> Option<StoryTarget> {
+    if let Ok(targets) = NPC_PED_TARGETS.lock() {
+        if let Some((_, t)) = targets.iter().find(|(p, _)| *p == ped) {
+            return Some(t.clone());
+        }
+    }
+    NPC_LATEST_STORY.lock().ok().and_then(|l| l.clone())
+}
+
+/// Reverse NPC Outfit Preserver applier: waits until NPC Lucia's body (`LUCIA_BODY_UPPERS` /
+/// `LUCIA_BODY_LOWERS`) is worn on the `MANDY_KEY` ped, strips Lucia's default clothes, and
+/// atomically applies Mandy's captured mission/scene clothing pieces (e.g. Pipeworks outfit).
+fn apply_pending_npc_story_outfits(now: u64) {
+    let peds = target_mandy_peds(now);
+    let mut more_work = false;
+
+    if peds.is_empty() {
+        if let Ok(latest) = NPC_LATEST_STORY.lock() {
+            if latest.as_ref().is_some_and(|t| now.saturating_sub(t.captured_ms) < 10_000) {
+                more_work = true;
+            }
+        }
+        if !more_work {
+            HAS_NPC_WORK.store(false, Ordering::Release);
+        }
+        return;
+    }
+
+    for ped in peds {
+        let Some(target) = npc_target_for_ped(ped) else {
+            continue;
+        };
+        let Some(ref clothing) = target.clothing else {
+            if now.saturating_sub(target.captured_ms) < 10_000 {
+                more_work = true;
+            }
+            continue;
+        };
+        if clothing.is_empty() {
+            continue;
+        }
+
+        let mut status = {
+            let mut st = NPC_PED_STATUS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, s)) = st.iter_mut().find(|(p, _)| *p == ped) {
+                if s.epoch != target.epoch {
+                    *s = ApplyStatus { epoch: target.epoch, done: false, attempts: 0, recoveries: 0, last_attempt_ms: 0 };
+                }
+                *s
+            } else {
+                let fresh = ApplyStatus { epoch: target.epoch, done: false, attempts: 0, recoveries: 0, last_attempt_ms: 0 };
+                if st.len() >= 16 {
+                    st.remove(0);
+                }
+                st.push((ped, fresh));
+                fresh
+            }
+        };
+
+        let cur = worn(ped);
+        // Wait until Lucia's body is actually worn on this NPC ped before swapping clothes.
+        let has_lucia_shell = cur.iter().any(|w| w.item == LUCIA_BODY_UPPERS || w.item == LUCIA_BODY_LOWERS);
+        if !has_lucia_shell {
+            if !status.done && now.saturating_sub(target.captured_ms) < 10_000 {
+                more_work = true;
+            }
+            continue;
+        }
+
+        if status.done {
+            // NPC Lucia cannot be undressed by the player, so if a cutscene/script resets her
+            // back to Lucia's default clothes at any point, re-apply Mandy's captured outfit.
+            let missing_piece = clothing.iter().any(|&(ci, cv, _)| {
+                item_def_exists(ci) && !cur.iter().any(|w| w.item == ci && w.variant == cv)
+            });
+            if missing_piece && status.recoveries < 8 {
+                let mut st = NPC_PED_STATUS.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some((_, s)) = st.iter_mut().find(|(p, _)| *p == ped) {
+                    s.done = false;
+                    s.attempts = 0;
+                    s.recoveries += 1;
+                    s.last_attempt_ms = 0;
+                    status = *s;
+                }
+                log::line(format_args!(
+                    "npc-story-look revert detected on ped={ped:#x} (epoch={}, rec={}); re-applying",
+                    target.epoch, status.recoveries
+                ));
+            } else {
+                continue;
+            }
+        }
+        if status.attempts >= 16 {
+            continue;
+        }
+
+        let mut steps = Vec::new();
+        for w in &cur {
+            if is_npc_clothing_slot(w.slot) && !clothing.iter().any(|&(ci, _, _)| ci == w.item) {
+                steps.push(Step { item: w.item, variant: w.variant, add: false });
+            }
+        }
+        for &(ci, cv, _) in clothing {
+            if !cur.iter().any(|w| w.item == ci && w.variant == cv) && item_def_exists(ci) {
+                steps.push(Step { item: ci, variant: cv, add: true });
+            }
+        }
+        // If Mandy's scene outfit leaves the chest uncovered (e.g. X-pasties in Pipeworks),
+        // equip Lucia's native nipples so NPC Lucia's chest renders naturally.
+        let chest_covered = clothing.iter().any(|&(_, _, slot)| is_npc_chest_covering_slot(slot));
+        let has_nipples = cur.iter().any(|w| w.slot == SLOT_BODYNIPPLES);
+        if !chest_covered && !has_nipples && item_def_exists(LUCIA_NIPPLES) {
+            steps.push(Step { item: LUCIA_NIPPLES, variant: BASE_VARIANT, add: true });
+        }
+
+        if steps.is_empty() {
+            let mut st = NPC_PED_STATUS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, s)) = st.iter_mut().find(|(p, _)| *p == ped) {
+                s.done = true;
+            }
+            log::line(format_args!(
+                "npc-story-look active on ped={ped:#x} (epoch={}, {} clothing pieces)",
+                target.epoch,
+                clothing.len()
+            ));
+            continue;
+        }
+
+        more_work = true;
+        if now.saturating_sub(status.last_attempt_ms) < 250 {
+            continue;
+        }
+
+        let rm = steps.iter().filter(|s| !s.add).count();
+        let add = steps.iter().filter(|s| s.add).count();
+        let res = put_pieces_atomic(ped, &steps);
+        if let Err(4) = res {
+            for s in &steps {
+                put_piece(ped, s.item, s.variant, s.add);
+            }
+        }
+        {
+            let mut st = NPC_PED_STATUS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, s)) = st.iter_mut().find(|(p, _)| *p == ped) {
+                s.attempts += 1;
+                s.last_attempt_ms = now;
+            }
+        }
+        log::line(format_args!(
+            "npc-story-look apply ped={ped:#x} (epoch={}, attempt={}, rm={rm}, add={add}, atomic={res:?})",
+            target.epoch,
+            status.attempts + 1
+        ));
+    }
+
+    if !more_work {
+        HAS_NPC_WORK.store(false, Ordering::Release);
+    }
+}
+
+pub fn install(base: usize) {
+    BASE.store(base, Ordering::Release);
+    MANDY_NATIVES_LOCK.store(base + RVA_NATIVES_LOCK, Ordering::Release);
+
+    // Verify put_piece entry bytes as a build-version sanity check.
+    let mut put_found = [0u8; 5];
+    if !mem::bytes(base + RVA_PUT_PIECE, &mut put_found) || put_found != PUT_PIECE_ENTRY {
+        log::line(format_args!("mandy_swap: put_piece mismatch ({put_found:02x?}): hooks NOT placed"));
+        crate::tracing::warn!("mandy-overhaul: unsupported game build at put_piece");
+        return;
+    }
+
+    let patches: Result<Vec<Patch>, String> = (|| {
+        Ok(vec![
+            hook::hook_entry(base + APPLY_OUTFIT, &APPLY_OUTFIT_PROLOGUE, outfit_entered, "dress hook")?,
+            hook::hook_entry(base + BUILD_PED, &BUILD_PED_PROLOGUE, build_entered, "build hook")?,
+            hook::redirect_call(base + WRAPPER_DRESS_SITE, base + APPLY_OUTFIT, dress_called, true, "repeat filter")?,
+            hook::hook_entry(base + CREATE_PLAYER, &CREATE_PLAYER_PROLOGUE, create_entered, "session hook")?,
+            hook::redirect_call(base + EVERY_FRAME_SITE, base + EVERY_FRAME_TARGET, every_frame_tick, false, "every-frame hook")?,
+        ])
+    })();
+
+    match patches.and_then(|p| hook::write_all(&p)) {
+        Ok(()) => {
+            log::line(format_args!("mandy_swap: 5 core hooks placed (dress, build, repeat filter, session, every-frame)"));
+        }
+        Err(e) => {
+            log::line(format_args!("mandy_swap: hook install failed: {e}"));
+            crate::tracing::warn!("mandy-overhaul: core hooks failed: {e}");
+            return;
+        }
+    }
+
+    // Hook RVA_LOCK so script_tick runs cleanly on game script threads under RVA_NATIVES_LOCK.
+    // SAFETY: entry bytes verified by detour; runs before any title thread starts.
+    match unsafe {
+        crate::larp_loader::detour(
+            base + RVA_LOCK,
+            LOCK_ENTRY,
+            &[],
+            mandy_lock_stub as *const () as usize,
+            &MANDY_ORIG_LOCK,
+        )
+    } {
+        Ok(()) => {
+            log::line(format_args!("mandy_swap: natives_lock hook placed (story outfit preserver active)"));
+            crate::tracing::info!("mandy-overhaul: Mandy swap + story outfit preserver installed");
+        }
+        Err(e) => {
+            log::line(format_args!("mandy_swap: natives_lock hook failed: {e}"));
+            crate::tracing::warn!("mandy-overhaul: natives_lock hook failed: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn body_exclusions_and_clothing_allowlist() {
+        // Protagonist swap must never copy Lucia body pieces even if a slot collides.
+        for &item in &LUCIA_BODY {
+            assert!(!is_clothing_piece_for(item, 0x3f50_f104, &LUCIA_BODY, false));
+        }
+        // Reverse NPC swap must never copy Mandy body/head/hair/shape/nude pieces onto NPC Lucia.
+        for &item in &MANDY_BODY {
+            assert!(!is_clothing_piece_for(item, 0x3f50_f104, &MANDY_BODY, true));
+        }
+        // Wearable clothing slots (e.g. Tanktops, Shorts, Dresses, Shoes) are preserved.
+        assert!(is_clothing_piece_for(MANDY_DEFAULT_TANK, 0x3f50_f104, &MANDY_BODY, true));
+        assert!(is_clothing_piece_for(0x1234_5678, 0xe067_789f, &MANDY_BODY, true)); // dress
+        assert!(is_clothing_piece_for(0x1234_5678, 0xd7c6_badd, &MANDY_BODY, true)); // shoes
+        // Pipeworks NPC extra slots (X-pasties, bikinis, earrings) are preserved on reverse swap.
+        assert!(is_clothing_piece_for(0x1234_5678, 0xb448_9362, &MANDY_BODY, true)); // tapes (X-pasties)
+        assert!(is_clothing_piece_for(0x1234_5678, 0xb6db_b95b, &MANDY_BODY, true)); // bikinis
+        assert!(is_clothing_piece_for(0x1234_5678, 0x8ac8_0303, &MANDY_BODY, true)); // earrings
+        assert!(!is_npc_chest_covering_slot(0xb448_9362)); // X-pasties need LUCIA_NIPPLES underneath
+        assert!(is_npc_chest_covering_slot(0x3f50_f104)); // Tanktops cover chest
+        // Non-clothing slots (e.g. arbitrary head/skin slot hash) are rejected.
+        assert!(!is_clothing_piece_for(0x1234_5678, 0xdead_beef, &MANDY_BODY, true));
+    }
+}

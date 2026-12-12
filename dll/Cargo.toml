@@ -1,0 +1,23 @@
+[package]
+name = "mandy-overhaul-dll"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Universal VODKA + LARP drop-in DLL for the Mandy Total Conversion Overhaul."
+
+[lib]
+name = "mandy_overhaul"
+crate-type = ["cdylib"]
+
+[dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = "symbols"
