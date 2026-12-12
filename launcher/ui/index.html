@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Mandy Overhaul Launcher</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- Vice City sunset backdrop -->
+  <div id="scene" aria-hidden="true">
+    <div class="sky"></div>
+    <div class="sun"></div>
+    <svg class="skyline" id="skyline" viewBox="0 0 1600 300" preserveAspectRatio="none"></svg>
+    <svg class="palms" viewBox="0 0 1600 600" preserveAspectRatio="xMidYMax slice">
+      <defs>
+        <g id="palm">
+          <path d="M0 0 C 6 -90, 18 -190, 52 -300" stroke="#12051f" stroke-width="13" fill="none" stroke-linecap="round"/>
+          <g transform="translate(52 -300)" fill="#12051f">
+            <path d="M0 0 C -40 -30, -95 -25, -140 15 C -95 -5, -45 -5, 0 0 Z"/>
+            <path d="M0 0 C -30 -55, -85 -75, -130 -60 C -80 -55, -35 -35, 0 0 Z"/>
+            <path d="M0 0 C 10 -55, 45 -95, 95 -100 C 55 -80, 25 -45, 0 0 Z"/>
+            <path d="M0 0 C 45 -35, 105 -35, 150 0 C 105 -15, 50 -15, 0 0 Z"/>
+            <path d="M0 0 C 40 5, 95 30, 120 85 C 85 45, 45 20, 0 0 Z"/>
+            <path d="M0 0 C -35 10, -80 45, -95 100 C -70 55, -35 25, 0 0 Z"/>
+            <circle r="9"/>
+          </g>
+        </g>
+      </defs>
+      <use href="#palm" transform="translate(70 640) scale(1.25)"/>
+      <use href="#palm" transform="translate(210 640) scale(0.95) rotate(-4)"/>
+      <use href="#palm" transform="translate(1440 640) scale(-1.15 1.15)"/>
+      <use href="#palm" transform="translate(1540 640) scale(-0.8 0.8) rotate(5)"/>
+    </svg>
+    <div class="shade"></div>
+    <div class="grain"></div>
+  </div>
+
+  <header class="titlebar" data-tauri-drag-region>
+    <div class="brand" data-tauri-drag-region>
+      <span class="logo" data-tauri-drag-region>MANDY</span>
+      <span class="title" data-tauri-drag-region>OVERHAUL LAUNCHER</span>
+      <span class="badge" data-tauri-drag-region>WIP</span>
+    </div>
+    <div class="win">
+      <button id="win-min" title="Minimize" tabindex="-1">&#x2015;</button>
+      <button id="win-close" title="Close" tabindex="-1">&#x2715;</button>
+    </div>
+  </header>
+
+  <nav class="tabs" id="tabs">
+    <span class="bumper">Q</span>
+    <button data-tab="install" class="active">Install</button>
+    <button data-tab="overview">Status &amp; WIP</button>
+    <button data-tab="settings">Settings</button>
+    <span class="bumper">E</span>
+    <div class="chip" id="chip">Checking...</div>
+  </nav>
+
+  <main>
+    <!-- INSTALL (Default noob-friendly 3-step wizard) -->
+    <section class="page active" id="page-install">
+      <div class="notice" id="conflict-notice" hidden>
+        <span id="conflict-text"></span>
+      </div>
+      <div class="panel steps">
+        <div class="step" id="step1">
+          <div class="num">1</div>
+          <div class="body">
+            <h2>Stock GTA 6 (1.0.2.1) Folder &amp; Patched Mirror</h2>
+            <p class="path" id="stock-path">Not selected yet</p>
+            <p class="state" id="stock-state"></p>
+            <p class="hint">Patched mirror: <code id="install-mirror-path">Auto-placed beside stock GTA 6</code> &middot; <button class="link" id="btn-change-mirror-1">Change</button> &middot; <button class="link" id="btn-open-mirror-1">Open</button></p>
+          </div>
+          <div class="step-btns col">
+            <button class="btn row-btn" id="btn-pick-stock">Browse</button>
+            <button class="btn row-btn" id="btn-autodetect">Auto-Detect</button>
+          </div>
+        </div>
+
+        <div class="step" id="step2">
+          <div class="num">2</div>
+          <div class="body">
+            <h2>Standalone VODKA (Recommended) or LARP Folder</h2>
+            <p class="path" id="launcher-path">Not selected yet</p>
+            <p class="state" id="launcher-state"></p>
+            <p class="hint">Use a <b>dedicated standalone</b> VODKA (recommended) or LARP copy without BBC Mods. Need VODKA? <button class="link" id="btn-get-vodka">Download VODKA</button></p>
+          </div>
+          <div class="step-btns">
+            <button class="btn row-btn" id="btn-pick-launcher">Browse</button>
+          </div>
+        </div>
+
+        <div class="step" id="step3">
+          <div class="num">3</div>
+          <div class="body">
+            <h2>Install Mandy Overhaul</h2>
+            <div class="edition-row">
+              <label class="toggle-pill" id="voice-toggle-wrap">
+                <input type="checkbox" id="chk-voice" checked>
+                <span>Include Full AI Voice Pack (+2.7 GB download, 16,915 lines &amp; cutscenes)</span>
+              </label>
+            </div>
+            <p class="state" id="install-state"></p>
+            <div class="progress" id="progress" hidden>
+              <div class="bar" id="bar"></div>
+              <span id="progress-text">Preparing...</span>
+            </div>
+            <p class="hint" id="install-hint">Downloads the official release from GitHub, patches all 6 texture stores + RPF text/UI/voice archives into your isolated mirror, installs the universal DLL, and configures VODKA automatically.</p>
+            <div class="inline-links">
+              <button class="link" id="btn-offline">Install from already-downloaded .zip folder</button>
+              <span class="dot">&middot;</span>
+              <button class="link" id="btn-verify">Verify install</button>
+              <span class="dot">&middot;</span>
+              <button class="link" id="btn-check-upd">Check for updates</button>
+            </div>
+          </div>
+          <div class="step-btns col">
+            <button class="btn big row-btn" id="btn-install">Install</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- OVERVIEW / STATUS & HONEST WIP NOTES -->
+    <section class="page" id="page-overview">
+      <div class="columns">
+        <div class="panel list" id="status-list">
+          <div class="section-title">Component Health</div>
+          <div class="row"><span class="name">Stock GTA 6 (1.0.2.1)</span><span class="val" id="ov-stock">—</span></div>
+          <div class="row"><span class="name">Isolated Mirror</span><span class="val" id="ov-mirror">—</span></div>
+          <div class="row"><span class="name">Texture Deltas (6 TTPFs)</span><span class="val" id="ov-ttpf">—</span></div>
+          <div class="row"><span class="name">RPF Text / UI / Voice</span><span class="val" id="ov-rpf">—</span></div>
+          <div class="row"><span class="name">mandy_overhaul.dll</span><span class="val" id="ov-dll">—</span></div>
+          <div class="row"><span class="name">xinput1_4.dll Loader</span><span class="val" id="ov-loader">—</span></div>
+          <div class="row"><span class="name">VODKA gameDir Link</span><span class="val" id="ov-vcfg">—</span></div>
+          <div class="section-title">Installed Version</div>
+          <div class="row"><span class="name">Build</span><span class="val" id="ov-ver">Not installed</span></div>
+          <div class="row"><span class="name">Voice Pack</span><span class="val" id="ov-voice">—</span></div>
+          <div class="row"><span class="name">Latest on GitHub</span><span class="val" id="ov-latest">Checking...</span></div>
+        </div>
+
+        <div class="panel detail">
+          <div class="hero">
+            <h1>Mandy Overhaul</h1>
+            <div class="meta">Standalone Total Conversion &middot; Build 1.0.2.1 (English) &middot; VODKA + LARP</div>
+          </div>
+          <div class="desc">
+            Swaps protagonist <b>Lucia</b> and NPC <b>Mandy</b> natively across gameplay, cutscenes, story outfits, Pipeworks NPC outfits, Hair Stylist / Safehouse Mirror, 3-tab Undress Wheel, workout muscle &amp; weight scaling, phone photos/wallpapers/gallery, Pipeworks 3D portraits, subtitles, and AI voice lines.
+          </div>
+          <div class="included warn-box">
+            <b>Standalone Compatibility Warning:</b> Mandy Overhaul is distributed strictly in its own repository and is <b>not compatible with BBC Mods (bbc_mods.dll)</b> or other wardrobe/swap/asset mods. Keep it in a dedicated VODKA or LARP folder.
+          </div>
+          <div class="section-title">Honest WIP Limitations</div>
+          <ul class="wip-list">
+            <li>Locked to Xbox Series X/S build <b>1.0.2.1</b> (English only).</li>
+            <li>Not yet full start-to-finish campaign playtested; late-game interiors beyond Pipeworks may still have unaudited props.</li>
+            <li>3 minor &ldquo;Brian, Jason, Lucia&rdquo; cutscene phone group-chat headers are still on the WIP roadmap.</li>
+            <li>Some AI voice lines may still have occasional cadence/prosody quirks compared to stock recordings.</li>
+          </ul>
+          <div class="actions-row">
+            <button class="btn" id="btn-open-repo">GitHub Repo</button>
+            <button class="btn" id="btn-open-releases">Releases Page</button>
+            <button class="btn" id="btn-verify-2">Verify Files</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SETTINGS -->
+    <section class="page" id="page-settings">
+      <div class="panel steps">
+        <div class="step">
+          <div class="num">&#x2699;</div>
+          <div class="body">
+            <h2>Isolated Patched Mirror Folder</h2>
+            <p class="path" id="mirror-path">Auto-placed beside stock GTA 6</p>
+            <p class="state" id="mirror-state"></p>
+            <p class="hint">Keep this on the <b>same drive</b> as your stock GTA 6 folder so untouched files use instant zero-space NTFS hardlinks.</p>
+          </div>
+          <div class="step-btns">
+            <button class="btn row-btn" id="btn-pick-mirror">Change</button>
+            <button class="btn row-btn" id="btn-open-mirror">Open</button>
+          </div>
+        </div>
+
+        <div class="step">
+          <div class="num">&#x26A1;</div>
+          <div class="body">
+            <h2>CPU Pipeline Workers (VODKA / LARP Launch Env)</h2>
+            <div class="workers-grid">
+              <label>Startup Workers (<code>LARP_PIPELINE_WORKERS</code>):
+                <select id="sel-workers">
+                  <option value="8">8 (Low RAM / 6-core)</option>
+                  <option value="12">12 (Balanced)</option>
+                  <option value="16">16 (Default)</option>
+                  <option value="20">20 (Fast 20+ thread CPU)</option>
+                  <option value="24">24 (Max on 28-thread CPU)</option>
+                </select>
+              </label>
+              <label>In-World Cap (<code>LARP_IN_WORLD_PIPELINE_WORKERS</code>):
+                <select id="sel-inworld">
+                  <option value="4">4 (Conservative)</option>
+                  <option value="8">8 (Default)</option>
+                  <option value="12">12 (Fast)</option>
+                  <option value="16">16 (Aggressive)</option>
+                </select>
+              </label>
+            </div>
+            <label class="toggle-pill small">
+              <input type="checkbox" id="chk-fullcopy">
+              <span>Allow full ~140 GB copy fallback if NTFS hardlinking fails (only needed across different drives)</span>
+            </label>
+          </div>
+          <div class="step-btns">
+            <button class="btn row-btn" id="btn-open-logs">Open Logs</button>
+          </div>
+        </div>
+
+        <div class="step danger">
+          <div class="num">&#x21BA;</div>
+          <div class="body">
+            <h2>Uninstall Mandy Overhaul</h2>
+            <p class="hint">Removes <code>mandy_overhaul.dll</code> (and restores VODKA's <code>gameDir</code> to stock). Optionally deletes the isolated patched mirror folder. Your stock GTA 6 folder and saves are never touched.</p>
+          </div>
+          <div class="step-btns col">
+            <button class="btn row-btn" id="btn-uninstall-dll">Remove DLL Only</button>
+            <button class="btn row-btn danger-btn" id="btn-uninstall-all">Remove DLL + Mirror</button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="helpbar" id="help">Select your stock GTA 6 folder and standalone VODKA/LARP folder, then click Install.</div>
+
+  <footer>
+    <div class="hints">
+      <span><span class="key">Q</span> / <span class="key">E</span> Switch Tab</span>
+      <span>Stock GTA 6 stays 100% untouched</span>
+    </div>
+    <button class="play" id="btn-play" disabled><span>Play</span></button>
+  </footer>
+
+  <div class="banner" id="banner" hidden>
+    <div class="b-title" id="banner-title"></div>
+    <div class="b-sub" id="banner-sub"></div>
+  </div>
+
+  <div class="toast" id="toast" hidden></div>
+
+  <div class="modal" id="modal" hidden>
+    <div class="box">
+      <h3 id="modal-title"></h3>
+      <p id="modal-text"></p>
+      <pre class="modal-log" id="modal-log" hidden></pre>
+      <div class="actions">
+        <button class="btn" id="modal-no">Cancel</button>
+        <button class="btn primary" id="modal-yes">OK</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

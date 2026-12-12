@@ -1,5 +1,6 @@
 # Build outputs
 /dll/target/
+/launcher/target/
 **/target/
 
 # Game archives & local mirrors (never commit stock or patched Rockstar game files)

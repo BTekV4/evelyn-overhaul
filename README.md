@@ -40,7 +40,8 @@ Zero copyrighted Rockstar game archives are stored in this repository. All asset
 
 ```text
 mandy-overhaul/
-├── Install-MandyOverhaul.ps1     # Automated safe mirror + patcher + DLL installer
+├── launcher/                     # Tauri v2 + Rust GUI Launcher (Mandy-Overhaul-Launcher.exe)
+├── Install-MandyOverhaul.ps1     # Advanced PowerShell CLI installer
 ├── release/
 │   └── mandy_overhaul.dll        # Prebuilt universal VODKA + LARP DLL
 ├── dll/                          # Full Rust source for mandy_overhaul.dll
@@ -52,6 +53,7 @@ mandy-overhaul/
 │   └── rpf_lite/                 # Minimal changed-key JSONs + 4 UI PNGs (~350 KB total)
 ├── tools/
 │   └── Build-TtpfPatches.ps1     # Maintainer script to regenerate .ttpfpatch files
+├── THIRD_PARTY_LICENSES.txt      # MIT / OFL / GPL notices for bundled tools & fonts
 └── README.md
 ```
 
@@ -59,10 +61,24 @@ mandy-overhaul/
 
 ## Installation (VODKA Recommended, LARP Supported)
 
-### Prerequisites
+### Easy Way (Recommended): Mandy Overhaul Launcher GUI
+No PowerShell, no manual zip extraction, and no hunting for `vicerpf.exe` or `xinput1_4.dll`:
+
+1. Download **`Mandy-Overhaul-Launcher.exe`** from the [GitHub Releases](https://github.com/fxceless/mandy-overhaul/releases) page and run it.
+2. **Step 1:** Click **Browse** and pick your unmodified GTA 6 (`1.0.2.1`) folder (never modified — a separate zero-space mirror is created beside it automatically).
+3. **Step 2:** Click **Browse** and pick a **dedicated standalone VODKA** (recommended) or LARP folder.
+4. **Step 3:** Leave **Include Full AI Voice Pack** checked (or uncheck for Lite Mode) and click **Install**.
+   - Automatically downloads & SHA-256-verifies the official release zips, builds the isolated mirror, patches all 6 `.ttpf` texture stores natively, runs bundled `vicerpf.exe` to rebuild `data.rpf` / `textures.rpf` / `story000.rpf`, installs `xinput1_4.dll` + `mods\mandy_overhaul.dll`, and points VODKA's `launcher-config.json` at your mirror.
+5. Click **PLAY**!
+
+---
+
+### Advanced / CLI Install (`Install-MandyOverhaul.ps1`)
+
+#### Prerequisites
 1. An unmodified Xbox Series X/S GTA 6 **`1.0.2.1`** folder (read-only source; never modified).
-2. A **standalone VODKA** (recommended) or **LARP** copy with the `xinput1_4.dll` mod loader (which loads `mods\*.dll` via `bbc_mod_init`).
-3. [`vicerpf.exe`](https://github.com/larpcity) (needed only to rebuild `data.rpf`, `textures.rpf`, and `pack\story000\story000.rpf`).
+2. A **standalone VODKA** (recommended) or **LARP** copy with the `xinput1_4.dll` mod loader (bundled in `mandy-overhaul-core-*.zip` under `tools\`).
+3. `vicerpf.exe` (bundled in `mandy-overhaul-core-*.zip` under `tools\`, MIT licensed).
 4. *(Optional)* The separately hosted **Mandy AI Voice Pack** (~3.3 GB) if you want full Mandy voice & cutscene audio in addition to text/textures/gameplay.
 
 ### Quick Install (Lite Mode — Textures, Text/Subtitles, UI & Gameplay DLL)
