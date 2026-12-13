@@ -176,10 +176,20 @@
 
     const iState = $("install-state");
     if (st.ready_to_play) {
-      const modeLabel = st.installed_voice ? "Full (+AI Voice Pack)" : "Installed";
-      iState.textContent = `${modeLabel} ${st.installed_tag ? `(${st.installed_tag})` : ""} — Ready to play!`;
-      iState.className = "state ok";
-      $("step3").classList.add("done");
+      if (st.voice_pack_detected === "stock") {
+        iState.textContent = "story000.rpf is still unpatched stock — click Update / Repair to rebuild RPF archives.";
+        iState.className = "state bad";
+        $("step3").classList.remove("done");
+      } else if (st.include_voice && st.voice_pack_detected !== "voice") {
+        iState.textContent = "Installed in Lite Mode (no AI Voice Pack) — click Update / Repair to install Full AI Voice Pack.";
+        iState.className = "state warn";
+        $("step3").classList.add("done");
+      } else {
+        const modeLabel = st.voice_pack_detected === "voice" ? "Full (+AI Voice Pack Verified)" : "Installed (Lite Mode)";
+        iState.textContent = `${modeLabel} ${st.installed_tag ? `(${st.installed_tag})` : ""} — Ready to play!`;
+        iState.className = "state ok";
+        $("step3").classList.add("done");
+      }
     } else if (!st.mirror_same_drive && !st.allow_full_copy) {
       iState.textContent = "Mirror folder is on a different drive than stock GTA 6 — change Mirror in Settings to the same drive.";
       iState.className = "state bad";
@@ -201,11 +211,23 @@
     setVal("ov-loader", st.loader_installed ? "Installed" : "Missing", st.loader_installed ? "ok" : "bad");
     setVal(
       "ov-vcfg",
-      st.launcher_kind === "vodka" ? (st.vodka_config_points_mirror ? "Linked" : "Not Linked") : "N/A (LARP)",
+      st.launcher_kind === "vodka"
+        ? (st.vodka_config_points_mirror ? "Linked (VODKA)" : "Not Linked")
+        : st.launcher_kind === "larp"
+          ? (st.vodka_config_points_mirror ? "Linked (game-dir.txt)" : "Not Linked")
+          : "—",
       st.vodka_config_points_mirror ? "ok" : "warn"
     );
     setVal("ov-ver", st.installed_tag || "Not installed", st.installed_tag ? "ok" : "warn");
-    setVal("ov-voice", st.installed_voice ? "Full AI Voice" : (st.ready_to_play ? "Lite (Stock Voice)" : "—"), st.installed_voice ? "ok" : "warn");
+    if (st.voice_pack_detected === "voice") {
+      setVal("ov-voice", "Full AI Voice (Verified)", "ok");
+    } else if (st.voice_pack_detected === "lite") {
+      setVal("ov-voice", "Lite (Stock Voice)", "warn");
+    } else if (st.voice_pack_detected === "stock") {
+      setVal("ov-voice", "Unpatched Stock RPF!", "bad");
+    } else {
+      setVal("ov-voice", "—", "warn");
+    }
     setVal("ov-latest", st.latest_release ? st.latest_release.tag : "Unknown", st.latest_release ? "ok" : "warn");
 
     // Settings tab
@@ -231,7 +253,7 @@
 
     // Play button + Helpbar
     const play = $("btn-play");
-    play.disabled = st.busy || !st.ready_to_play;
+    play.disabled = st.busy || st.game_running || !st.ready_to_play;
     play.querySelector("span").textContent = st.game_running ? "Running" : "Play";
 
     if (st.game_running) {

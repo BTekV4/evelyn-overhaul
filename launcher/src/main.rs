@@ -106,6 +106,7 @@ struct Status {
     in_world_workers: u32,
     installed_tag: String,
     installed_voice: bool,
+    voice_pack_detected: String, // "voice" | "lite" | "stock" | "missing"
     dll_installed: bool,
     loader_installed: bool,
     vodka_config_points_mirror: bool,
@@ -177,14 +178,30 @@ fn save_config(cfg: &Config) -> Result<(), String> {
     fs::write(&p, json.as_bytes()).map_err(|e| format!("write config: {e}"))
 }
 
-fn read_vodka_game_dir(launcher_dir: &Path) -> Option<PathBuf> {
-    let cfg_path = launcher_dir.join("launcher-config.json");
-    let raw = fs::read_to_string(&cfg_path).ok()?;
+fn vodka_appdata_config_path() -> Option<PathBuf> {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("app.skuza.vodka").join("launcher-config.json"))
+}
+
+fn read_vodka_game_dir_from_file(cfg_path: &Path) -> Option<PathBuf> {
+    let raw = fs::read_to_string(cfg_path).ok()?;
     let clean = raw.trim_start_matches('\u{feff}');
     let v: serde_json::Value = serde_json::from_str(clean).ok()?;
     let gd = v.get("paths")?.get("gameDir")?.as_str()?;
     let p = PathBuf::from(gd);
     if !gd.is_empty() && p.is_dir() { Some(p) } else { None }
+}
+
+fn read_vodka_game_dir(launcher_dir: &Path) -> Option<PathBuf> {
+    let local = launcher_dir.join("launcher-config.json");
+    if let Some(p) = read_vodka_game_dir_from_file(&local) {
+        return Some(p);
+    }
+    if let Some(appdata) = vodka_appdata_config_path() {
+        return read_vodka_game_dir_from_file(&appdata);
+    }
+    None
 }
 
 fn auto_detect_paths(cfg: &mut Config) {
@@ -380,7 +397,12 @@ fn same_drive(a: &Path, b: &Path) -> bool {
 }
 
 fn is_game_or_emu_running() -> bool {
-    let targets = ["game_scarlett_master.exe", "vodka.exe", "larp.exe"];
+    let targets = [
+        "game_scarlett_master.exe",
+        "vodka.exe",
+        "vodka-launcher.exe",
+        "larp.exe",
+    ];
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE || snap.is_null() {
@@ -432,6 +454,57 @@ fn list_conflicting_dlls(mods_dir: &Path) -> Vec<String> {
     out
 }
 
+fn norm_path_key(p: &Path) -> String {
+    p.to_string_lossy()
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase()
+}
+
+fn larp_root_dir(launcher_dir: &Path) -> PathBuf {
+    if launcher_dir.join("bin").join("larp.exe").is_file() {
+        return launcher_dir.to_path_buf();
+    }
+    if launcher_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+    {
+        if let Some(parent) = launcher_dir.parent() {
+            if parent.join("game-dir.txt").is_file() || parent.join("series-x.cmd").is_file() {
+                return parent.to_path_buf();
+            }
+        }
+    }
+    launcher_dir.to_path_buf()
+}
+
+fn larp_config_points_to_mirror(launcher_dir: &Path, mirror_dir: &Path) -> bool {
+    if mirror_dir.as_os_str().is_empty() {
+        return false;
+    }
+    let cfg_path = larp_root_dir(launcher_dir).join("game-dir.txt");
+    let Ok(raw) = fs::read_to_string(&cfg_path) else {
+        return false;
+    };
+    let first = raw
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let norm_a = first.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    let norm_b = norm_path_key(mirror_dir);
+    !norm_a.is_empty() && norm_a == norm_b
+}
+
+fn update_larp_game_dir(launcher_dir: &Path, target_game_dir: &Path) -> Result<(), String> {
+    let root = larp_root_dir(launcher_dir);
+    let cfg_path = root.join("game-dir.txt");
+    let content = format!("{}\r\n", target_game_dir.to_string_lossy());
+    fs::write(&cfg_path, content.as_bytes())
+        .map_err(|e| format!("write {}: {e}", cfg_path.display()))
+}
+
 fn vodka_config_points_to_mirror(launcher_dir: &Path, mirror_dir: &Path) -> bool {
     if mirror_dir.as_os_str().is_empty() {
         return false;
@@ -448,34 +521,91 @@ fn vodka_config_points_to_mirror(launcher_dir: &Path, mirror_dir: &Path) -> bool
         return false;
     };
     let norm_a = gd.trim_end_matches(['\\', '/']).to_ascii_lowercase();
-    let norm_b = mirror_dir
-        .to_string_lossy()
-        .trim_end_matches(['\\', '/'])
-        .to_ascii_lowercase();
+    let norm_b = norm_path_key(mirror_dir);
     !norm_a.is_empty() && norm_a == norm_b
 }
 
-fn update_vodka_launcher_config(launcher_dir: &Path, mirror_dir: &Path) -> Result<(), String> {
-    let cfg_path = launcher_dir.join("launcher-config.json");
-    if !cfg_path.is_file() {
-        return Ok(());
+fn update_vodka_launcher_config(launcher_dir: &Path, target_game_dir: &Path) -> Result<(), String> {
+    // Ensure portable mode marker exists so VODKA reads/writes <launcher_dir>\launcher-config.json
+    // instead of %APPDATA%\app.skuza.vodka\launcher-config.json (which may point to stock GTA 6).
+    let portable_marker = launcher_dir.join("vodka-portable.txt");
+    if !portable_marker.exists() {
+        fs::write(&portable_marker, b"")
+            .map_err(|e| format!("create {}: {e}", portable_marker.display()))?;
     }
-    let raw = fs::read_to_string(&cfg_path)
-        .map_err(|e| format!("read {}: {e}", cfg_path.display()))?;
-    let clean = raw.trim_start_matches('\u{feff}');
-    let mut v: serde_json::Value = serde_json::from_str(clean)
-        .map_err(|e| format!("parse {}: {e}", cfg_path.display()))?;
-    if let Some(paths) = v.get_mut("paths").and_then(|p| p.as_object_mut()) {
+
+    let cfg_path = launcher_dir.join("launcher-config.json");
+    let mut v: serde_json::Value = if cfg_path.is_file() {
+        let raw = fs::read_to_string(&cfg_path)
+            .map_err(|e| format!("read {}: {e}", cfg_path.display()))?;
+        let clean = raw.trim_start_matches('\u{feff}');
+        serde_json::from_str(clean)
+            .map_err(|e| format!("parse {}: {e}", cfg_path.display()))?
+    } else if let Some(appdata_cfg) = vodka_appdata_config_path().filter(|p| p.is_file()) {
+        // Seed from user's existing VODKA settings (resolution, DLSS, RT, etc.) without touching AppData
+        match fs::read_to_string(&appdata_cfg)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}')).ok())
+        {
+            Some(seeded) if seeded.is_object() => seeded,
+            _ => serde_json::json!({ "paths": {} }),
+        }
+    } else {
+        serde_json::json!({ "paths": {} })
+    };
+
+    let root = v
+        .as_object_mut()
+        .ok_or_else(|| format!("{} is not a JSON object", cfg_path.display()))?;
+    if !root.get("paths").is_some_and(|p| p.is_object()) {
+        root.insert("paths".to_string(), serde_json::json!({}));
+    }
+    let paths = root
+        .get_mut("paths")
+        .and_then(|p| p.as_object_mut())
+        .ok_or_else(|| "launcher-config.json missing paths object".to_string())?;
+    paths.insert(
+        "gameDir".to_string(),
+        serde_json::Value::String(target_game_dir.to_string_lossy().into_owned()),
+    );
+    let local_vodka_exe = launcher_dir.join("vodka.exe");
+    if local_vodka_exe.is_file() {
         paths.insert(
-            "gameDir".to_string(),
-            serde_json::Value::String(mirror_dir.to_string_lossy().into_owned()),
+            "larpExe".to_string(),
+            serde_json::Value::String(local_vodka_exe.to_string_lossy().into_owned()),
         );
     }
+
     // Always write UTF-8 WITHOUT BOM (critical for VODKA's JSON parser)
     let out = serde_json::to_string_pretty(&v)
         .map_err(|e| format!("serialize launcher-config.json: {e}"))?;
     fs::write(&cfg_path, out.as_bytes())
         .map_err(|e| format!("write {}: {e}", cfg_path.display()))
+}
+
+const STOCK_STORY000_BYTES: u64 = 20_022_508_672;
+const VOICE_PACK_MIN_DELTA_BYTES: u64 = 150_000_000;
+
+/// Inspect mirror's pack\story000\story000.rpf against stock to verify whether the AI Voice Pack
+/// is actually packed (+241 MB over stock) vs Lite Mode (~stock size) vs untouched stock.
+fn detect_story000_mode(stock_dir: Option<&Path>, mirror_dir: &Path) -> &'static str {
+    let rel = Path::new("pack").join("story000").join("story000.rpf");
+    let mirror_rpf = mirror_dir.join(&rel);
+    let Ok(m_meta) = fs::metadata(&mirror_rpf) else {
+        return "missing";
+    };
+    let m_len = m_meta.len();
+    let s_len = stock_dir
+        .and_then(|s| fs::metadata(s.join(&rel)).ok())
+        .map(|m| m.len())
+        .unwrap_or(STOCK_STORY000_BYTES);
+    if m_len == s_len {
+        "stock"
+    } else if m_len >= s_len.saturating_add(VOICE_PACK_MIN_DELTA_BYTES) {
+        "voice"
+    } else {
+        "lite"
+    }
 }
 
 const TTPF_TARGETS: [&str; 6] = [
@@ -518,10 +648,10 @@ fn build_status(state: &AppState) -> Status {
     } else {
         Vec::new()
     };
-    let vodka_config_points_mirror = if kind == "vodka" {
-        vodka_config_points_to_mirror(&launcher_path, &mirror_path)
-    } else {
-        true
+    let vodka_config_points_mirror = match kind {
+        "vodka" => vodka_config_points_to_mirror(&launcher_path, &mirror_path),
+        "larp" => larp_config_points_to_mirror(&launcher_path, &mirror_path),
+        _ => false,
     };
 
     let ttpf_present_count = if mirror_exists {
@@ -533,6 +663,17 @@ fn build_status(state: &AppState) -> Status {
         RPF_TARGETS.iter().filter(|r| mirror_path.join(r).is_file()).count()
     } else {
         0
+    };
+    let stock_opt = if stock_valid { Some(stock_path.as_path()) } else { None };
+    let voice_pack_detected = if mirror_exists {
+        detect_story000_mode(stock_opt, &mirror_path).to_string()
+    } else {
+        "missing".to_string()
+    };
+    let installed_voice = if mirror_exists {
+        voice_pack_detected == "voice"
+    } else {
+        cfg.installed_voice
     };
 
     let ready_to_play = mirror_exists
@@ -557,7 +698,8 @@ fn build_status(state: &AppState) -> Status {
         pipeline_workers: cfg.pipeline_workers,
         in_world_workers: cfg.in_world_workers,
         installed_tag: cfg.installed_tag,
-        installed_voice: cfg.installed_voice,
+        installed_voice,
+        voice_pack_detected,
         dll_installed,
         loader_installed,
         vodka_config_points_mirror,
@@ -1070,6 +1212,7 @@ fn run_install_pipeline(
 
         let mut built = Vec::new();
         collect_files(&tmp_out, &mut built)?;
+        let mut installed_rpfs = 0usize;
         for rf in built {
             if rf.extension().and_then(|s| s.to_str()) != Some("rpf") {
                 continue;
@@ -1083,6 +1226,21 @@ fn run_install_pipeline(
                 fs::remove_file(&dst).map_err(|e| format!("remove old {}: {e}", dst.display()))?;
             }
             fs::rename(&rf, &dst).map_err(|e| format!("install {}: {e}", rel.display()))?;
+            installed_rpfs += 1;
+        }
+        if installed_rpfs < RPF_TARGETS.len() {
+            return Err(format!(
+                "vicerpf mod pack only produced {installed_rpfs}/{} expected RPF archives.",
+                RPF_TARGETS.len()
+            ));
+        }
+        if voice_dir.is_some() {
+            let mode = detect_story000_mode(Some(&stock_dir), &mirror_dir);
+            if mode != "voice" {
+                return Err(format!(
+                    "AI Voice Pack verification failed after packing: pack\\story000\\story000.rpf looks like '{mode}' instead of Full AI Voice. Check free disk space and retry."
+                ));
+            }
         }
         Ok(())
     })();
@@ -1090,7 +1248,7 @@ fn run_install_pipeline(
     let _ = fs::remove_dir_all(&tmp_work);
     rpf_result?;
 
-    // 4. Deploy mandy_overhaul.dll + xinput1_4.dll + update VODKA launcher-config.json (93%..100%)
+    // 4. Deploy mandy_overhaul.dll + xinput1_4.dll + point VODKA/LARP at mirror (93%..100%)
     emit_progress(app, "Installing universal mod DLL", "Placing mandy_overhaul.dll and xinput1_4.dll...", 94.0, false);
     let dll_src = core_dir.join("release").join("mandy_overhaul.dll");
     let loader_src = core_dir.join("tools").join("xinput1_4.dll");
@@ -1109,8 +1267,11 @@ fn run_install_pipeline(
     }
 
     if kind == "vodka" {
-        emit_progress(app, "Configuring VODKA", "Pointing launcher-config.json at isolated mirror...", 98.0, false);
+        emit_progress(app, "Configuring VODKA", "Creating portable marker & pointing launcher-config.json at isolated mirror...", 98.0, false);
         update_vodka_launcher_config(&launcher_dir, &mirror_dir)?;
+    } else if kind == "larp" {
+        emit_progress(app, "Configuring LARP", "Pointing game-dir.txt at isolated mirror...", 98.0, false);
+        update_larp_game_dir(&launcher_dir, &mirror_dir)?;
     }
 
     // Save patch metadata into app_data for future offline verify
@@ -1387,6 +1548,31 @@ async fn install_online(app: AppHandle, state: State<'_, Arc<AppState>>) -> Resu
     }
 }
 
+fn find_offline_voice_zip(folder: &Path, exact_name: &str, stem_prefix: &str) -> Option<PathBuf> {
+    let exact = folder.join(exact_name);
+    if exact.is_file() {
+        return Some(exact);
+    }
+    let mut candidates: Vec<PathBuf> = fs::read_dir(folder)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            if !p.is_file() {
+                return false;
+            }
+            let lower = p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            lower.starts_with(stem_prefix) && lower.ends_with(".zip")
+        })
+        .collect();
+    candidates.sort();
+    candidates.into_iter().next()
+}
+
 #[tauri::command]
 async fn install_offline(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<Status, String> {
     let picked = tauri::async_runtime::spawn_blocking(|| {
@@ -1424,9 +1610,24 @@ async fn install_offline(app: AppHandle, state: State<'_, Arc<AppState>>) -> Res
         let core_zip = core_zip.ok_or_else(|| {
             format!("No mandy-overhaul-core-*.zip found in {}", folder.display())
         })?;
-        let z1 = folder.join(VOICE_PART1_NAME);
-        let z2 = folder.join(VOICE_PART2_NAME);
-        let has_voice_zips = z1.is_file() && z2.is_file();
+        let z1 = find_offline_voice_zip(&folder, VOICE_PART1_NAME, "mandy-overhaul-voice-pack-part1");
+        let z2 = find_offline_voice_zip(&folder, VOICE_PART2_NAME, "mandy-overhaul-voice-pack-part2");
+        if cfg.include_voice {
+            let mut missing = Vec::new();
+            if z1.is_none() {
+                missing.push(VOICE_PART1_NAME);
+            }
+            if z2.is_none() {
+                missing.push(VOICE_PART2_NAME);
+            }
+            if !missing.is_empty() {
+                return Err(format!(
+                    "'Include Full AI Voice Pack' is checked, but {} was not found in {}.\n\nPlace both voice pack .zip files in that folder and try again, or uncheck 'Include Full AI Voice Pack' for Lite Mode.",
+                    missing.join(" and "),
+                    folder.display()
+                ));
+            }
+        }
 
         let work = app_data_root().join("extract_tmp");
         let core_dir = work.join("core");
@@ -1435,9 +1636,11 @@ async fn install_offline(app: AppHandle, state: State<'_, Arc<AppState>>) -> Res
             let _ = fs::remove_dir_all(&work);
         }
         extract_zip_safe(&app_h, &core_zip, &core_dir, "Extracting Local Core Package", 5.0, 15.0)?;
-        let voice_opt = if cfg.include_voice && has_voice_zips {
-            extract_zip_safe(&app_h, &z1, &voice_dir, "Extracting Local Voice Pack (1/2)", 20.0, 12.0)?;
-            extract_zip_safe(&app_h, &z2, &voice_dir, "Extracting Local Voice Pack (2/2)", 32.0, 12.0)?;
+        let voice_opt = if cfg.include_voice {
+            let p1 = z1.as_ref().unwrap();
+            let p2 = z2.as_ref().unwrap();
+            extract_zip_safe(&app_h, p1, &voice_dir, "Extracting Local Voice Pack (1/2)", 20.0, 12.0)?;
+            extract_zip_safe(&app_h, p2, &voice_dir, "Extracting Local Voice Pack (2/2)", 32.0, 12.0)?;
             Some(voice_dir.as_path())
         } else {
             None
@@ -1529,11 +1732,44 @@ async fn verify_install(app: AppHandle, state: State<'_, Arc<AppState>>) -> Resu
         }
 
         for r in RPF_TARGETS {
-            let exists = mirror.join(r).is_file();
+            let mp = mirror.join(r);
+            let exists = mp.is_file();
             if !exists {
                 ok = false;
+                lines.push(format!("[FAIL] {r} (missing)"));
+                continue;
             }
-            lines.push(format!("[{}] {}", if exists { "PASS" } else { "FAIL" }, r));
+            if r.ends_with("story000.rpf") {
+                let mode = detect_story000_mode(stock_opt, &mirror);
+                match mode {
+                    "voice" => lines.push(format!("[PASS] {r} (Full AI Voice Pack verified)")),
+                    "lite" => {
+                        if cfg.include_voice {
+                            ok = false;
+                            lines.push(format!("[FAIL] {r} (Lite Mode only — AI Voice Pack is NOT packed; click Update / Repair!)"));
+                        } else {
+                            lines.push(format!("[PASS] {r} (Lite Mode — stock voice)"));
+                        }
+                    }
+                    "stock" => {
+                        ok = false;
+                        lines.push(format!("[FAIL] {r} (unpatched stock archive!)"));
+                    }
+                    _ => {
+                        ok = false;
+                        lines.push(format!("[FAIL] {r} (missing)"));
+                    }
+                }
+            } else {
+                let m_len = fs::metadata(&mp).map(|m| m.len()).unwrap_or(0);
+                let s_len = stock_opt.and_then(|s| fs::metadata(s.join(r)).ok()).map(|m| m.len());
+                if s_len.is_some_and(|sl| sl == m_len) {
+                    ok = false;
+                    lines.push(format!("[FAIL] {r} (matches stock size — not patched!)"));
+                } else {
+                    lines.push(format!("[PASS] {r}"));
+                }
+            }
         }
 
         let (kind, _, loader_dir, mods_dir) = launcher_layout(&launcher);
@@ -1546,10 +1782,26 @@ async fn verify_install(app: AppHandle, state: State<'_, Arc<AppState>>) -> Resu
         lines.push(format!("[{}] xinput1_4.dll loader", if has_loader { "PASS" } else { "FAIL" }));
         if kind == "vodka" {
             let cfg_ok = vodka_config_points_to_mirror(&launcher, &mirror);
+            let portable_ok = launcher.join("vodka-portable.txt").is_file()
+                || launcher.join("launcher-config.json").is_file();
+            if !cfg_ok || !portable_ok {
+                ok = false;
+            }
+            lines.push(format!(
+                "[{}] VODKA launcher-config.json gameDir{}",
+                if cfg_ok && portable_ok { "PASS" } else { "FAIL" },
+                if !cfg_ok { " (NOT pointing to mirror — click Update / Repair or Play!)" } else { "" }
+            ));
+        } else if kind == "larp" {
+            let cfg_ok = larp_config_points_to_mirror(&launcher, &mirror);
             if !cfg_ok {
                 ok = false;
             }
-            lines.push(format!("[{}] VODKA launcher-config.json gameDir", if cfg_ok { "PASS" } else { "FAIL" }));
+            lines.push(format!(
+                "[{}] LARP game-dir.txt{}",
+                if cfg_ok { "PASS" } else { "FAIL" },
+                if !cfg_ok { " (NOT pointing to mirror — click Update / Repair or Play!)" } else { "" }
+            ));
         }
 
         emit_progress(&app_h, "Verification complete", if ok { "All checks passed" } else { "Issues found" }, 100.0, false);
@@ -1596,6 +1848,8 @@ async fn uninstall_mod(state: State<'_, Arc<AppState>>, delete_mirror: bool) -> 
         }
         if kind == "vodka" && stock.is_dir() && vodka_config_points_to_mirror(&launcher, &mirror) {
             let _ = update_vodka_launcher_config(&launcher, &stock);
+        } else if kind == "larp" && stock.is_dir() && larp_config_points_to_mirror(&launcher, &mirror) {
+            let _ = update_larp_game_dir(&launcher, &stock);
         }
     }
 
@@ -1619,6 +1873,9 @@ async fn uninstall_mod(state: State<'_, Arc<AppState>>, delete_mirror: bool) -> 
 
 #[tauri::command]
 async fn launch_game(state: State<'_, Arc<AppState>>) -> Result<Status, String> {
+    if is_game_or_emu_running() {
+        return Err("VODKA / LARP / GTA 6 is already running. Close it first so the Mandy Overhaul mirror path is loaded cleanly.".into());
+    }
     let cfg = state.cfg.lock().unwrap().clone();
     let launcher = PathBuf::from(&cfg.launcher_dir);
     let mirror = PathBuf::from(&cfg.mirror_game_dir);
@@ -1626,17 +1883,56 @@ async fn launch_game(state: State<'_, Arc<AppState>>) -> Result<Status, String> 
     if kind == "none" || !exe.is_file() {
         return Err("Pick your VODKA or LARP folder first.".into());
     }
-    if kind == "vodka" && mirror.is_dir() {
-        let _ = update_vodka_launcher_config(&launcher, &mirror);
+    if !mirror.join("game_scarlett_master.exe").is_file() {
+        return Err("Patched mirror is missing game_scarlett_master.exe. Run Install first.".into());
     }
 
-    let mut cmd = Command::new(&exe);
-    cmd.current_dir(&launcher)
-        .env("LARP_STRETCH", "1")
-        .env("LARP_BG_ECORES", "0")
-        .env("LARP_PIPELINE_WORKERS", cfg.pipeline_workers.to_string())
-        .env("LARP_IN_WORLD_PIPELINE_WORKERS", cfg.in_world_workers.to_string());
-    cmd.spawn().map_err(|e| format!("launch {}: {e}", exe.display()))?;
+    if kind == "vodka" {
+        update_vodka_launcher_config(&launcher, &mirror)?;
+        let mut cmd = Command::new(&exe);
+        cmd.current_dir(&launcher)
+            .env("LARP_GAME_DIR", &mirror)
+            .env("LARP_STRETCH", "1")
+            .env("LARP_BG_ECORES", "0")
+            .env("LARP_PIPELINE_WORKERS", cfg.pipeline_workers.to_string())
+            .env("LARP_IN_WORLD_PIPELINE_WORKERS", cfg.in_world_workers.to_string());
+        if exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("vodka.exe"))
+        {
+            cmd.arg("run")
+                .arg(mirror.join("game_scarlett_master.exe"))
+                .arg("--execute");
+        }
+        cmd.spawn().map_err(|e| format!("launch {}: {e}", exe.display()))?;
+    } else if kind == "larp" {
+        update_larp_game_dir(&launcher, &mirror)?;
+        let larp_root = larp_root_dir(&launcher);
+        let series_x = larp_root.join("series-x.cmd");
+        if series_x.is_file() {
+            let mut cmd = Command::new("cmd.exe");
+            cmd.current_dir(&larp_root)
+                .args(["/C", "series-x.cmd"])
+                .env("LARP_STRETCH", "1")
+                .env("LARP_BG_ECORES", "0")
+                .env("LARP_PIPELINE_WORKERS", cfg.pipeline_workers.to_string())
+                .env("LARP_IN_WORLD_PIPELINE_WORKERS", cfg.in_world_workers.to_string());
+            cmd.spawn().map_err(|e| format!("launch {}: {e}", series_x.display()))?;
+        } else {
+            let mirror_exe = mirror.join("game_scarlett_master.exe");
+            let mut cmd = Command::new(&exe);
+            cmd.current_dir(&larp_root)
+                .arg("run")
+                .arg(&mirror_exe)
+                .arg("--execute")
+                .env("LARP_STRETCH", "1")
+                .env("LARP_BG_ECORES", "0")
+                .env("LARP_PIPELINE_WORKERS", cfg.pipeline_workers.to_string())
+                .env("LARP_IN_WORLD_PIPELINE_WORKERS", cfg.in_world_workers.to_string());
+            cmd.spawn().map_err(|e| format!("launch {}: {e}", exe.display()))?;
+        }
+    }
     Ok(build_status(&state))
 }
 
@@ -1725,5 +2021,63 @@ mod tests {
             "https://github.com/fxceless/mandy-overhaul/releases/download/v0.1.0-wip/mandy-overhaul-core-v0.1.0-wip.zip"
         ));
         assert!(!is_allowed_release_url("https://evil.example.com/payload.zip"));
+    }
+
+    #[test]
+    fn vodka_config_creates_portable_files_when_missing() {
+        let dir = std::env::temp_dir().join(format!("mandy-launcher-vodka-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("vodka.exe"), b"stub").unwrap();
+        let mirror = dir.join("game-mandy-overhaul");
+
+        update_vodka_launcher_config(&dir, &mirror).unwrap();
+        assert!(dir.join("vodka-portable.txt").is_file());
+        assert!(dir.join("launcher-config.json").is_file());
+        assert!(vodka_config_points_to_mirror(&dir, &mirror));
+
+        let raw = fs::read_to_string(dir.join("launcher-config.json")).unwrap();
+        assert!(!raw.starts_with('\u{feff}'));
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["paths"]["larpExe"].as_str().unwrap(), dir.join("vodka.exe").to_string_lossy());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn larp_game_dir_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("mandy-launcher-larp-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        fs::write(dir.join("bin").join("larp.exe"), b"stub").unwrap();
+        let mirror = dir.join("game-mandy-overhaul");
+
+        update_larp_game_dir(&dir, &mirror).unwrap();
+        assert!(larp_config_points_to_mirror(&dir, &mirror));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offline_voice_zip_matcher_handles_duplicates() {
+        let dir = std::env::temp_dir().join(format!("mandy-launcher-offline-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("mandy-overhaul-voice-pack-part1 (1).zip"), b"zip").unwrap();
+        let found = find_offline_voice_zip(&dir, VOICE_PART1_NAME, "mandy-overhaul-voice-pack-part1");
+        assert!(found.is_some());
+        let missing = find_offline_voice_zip(&dir, VOICE_PART2_NAME, "mandy-overhaul-voice-pack-part2");
+        assert!(missing.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_story000_mode_real_mirror_if_present() {
+        let stock = Path::new(r"C:\Games\gta 6\GTA 6");
+        let mirror = Path::new(r"C:\Games\gta 6\test-builds\game-mandy-overhaul");
+        if stock.join("pack").join("story000").join("story000.rpf").is_file()
+            && mirror.join("pack").join("story000").join("story000.rpf").is_file()
+        {
+            assert_eq!(detect_story000_mode(Some(stock), mirror), "voice");
+            assert_eq!(detect_story000_mode(Some(stock), stock), "stock");
+        }
     }
 }
