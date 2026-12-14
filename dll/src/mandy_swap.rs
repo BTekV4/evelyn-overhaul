@@ -11,7 +11,7 @@
 //! 3. NPC Mandy peds (`MANDY_KEY`) are swapped to Lucia (`swap_places`), so there are no twin Mandys.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use super::hook::{self, Patch, Regs};
@@ -51,6 +51,7 @@ const RVA_REQ_CLEAR: usize = 0x0277_50b0;
 const RVA_REQ_ADD_LOOK: usize = 0x0277_5560;
 const RVA_REQ_GET: usize = 0x0277_2490;
 const RVA_ITEM_DEF: usize = 0x0006_5fb0;
+const RVA_IS_BODY_SLOT: usize = 0x011d_6060;
 const SLOT_BODYNIPPLES: u32 = 0x560b_fb65;
 const LUCIA_NIPPLES: u32 = 0xc4a5_0ff5;
 const BASE_VARIANT: u32 = 0x44e2_1c90;
@@ -95,6 +96,7 @@ const MANDY_BODY_UPPERS: u32 = 0x806b_7d17;
 const MANDY_BODY_LOWERS: u32 = 0x2d33_8191;
 const MANDY_HEAD: u32 = 0xda41_b1ae;
 const MANDY_DEFAULT_TANK: u32 = 0x00f9_06ae;
+const MANDY_DEFAULT_SHORTS: u32 = 0xf7b4_7268;
 const MANDY_DEFAULT_NECKLACE: u32 = 0xbcb9_eef9;
 
 const LUCIA_BODY_UPPERS: u32 = 0x492e_ee75;
@@ -120,6 +122,16 @@ const LUCIA_BODY: [u32; 28] = [
     0x4086_335a, 0x492e_ee75, 0x4940_0ca6, 0x5ba5_864b, 0x5ca5_6403, 0x5f68_91a8, 0x6675_a3a8, 0x998d_7603,
     0x9b09_8d4e, 0xa4ee_28a8, 0xabc6_37da, 0xb669_3d58, 0xc4a5_0ff5, 0xc692_bc3f, 0xcd0b_9b15, 0xdc18_0dce,
     0xdd50_0b66, 0xdde9_3772, 0xf058_5a87, 0xf4bb_0664,
+];
+
+/// Shared nude/invisible-underlayer pieces that the game's outfit composer often attaches even onto
+/// pure Mandy custom outfits (`has_mandy_body == true`). Still excluded by `LUCIA_BODY` when copying
+/// story clothing onto Mandy, but MUST NOT by themselves trigger swapping a valid Mandy custom outfit
+/// back to `MANDY_LOOK` (default crop top & shorts).
+const LUCIA_NUDE_OR_INVIS: [u32; 3] = [
+    0x5ba5_864b, // female genitals
+    0xc4a5_0ff5, // nipples
+    0x4940_0ca6, // invisible bra underlayer
 ];
 
 /// Strictly wearable outer/under clothing & accessory slots (verified against decoded Lucia & Mandy PSOs).
@@ -197,10 +209,11 @@ const CLOTHING_SLOTS: &[u32] = &[
 /// Work boots (`bootswork_fr1_005_mid_fh_full`) whose static PSO slot is 0 (inherited from parent).
 const KNOWN_EXTRA_CLOTHING: &[u32] = &[0x80af_50fc];
 
-/// Additional wearable clothing/accessory slots that NPC scene outfits (e.g. Mandy's Pipeworks look)
-/// may use beyond `CLOTHING_SLOTS`. Strictly clothing & wearable accessories ONLY — never body/head/hair/skin.
+/// Additional strictly wearable clothing/accessory slots (bikinis, swimwear, stockings, leggings,
+/// earrings, glasses, bags, chokers, caps, pasties, etc.) used by both protagonist custom outfits
+/// and NPC scene outfits. Strictly clothing & wearable accessories ONLY — never body/head/hair/skin.
 #[rustfmt::skip]
-const NPC_EXTRA_CLOTHING_SLOTS: &[u32] = &[
+const EXTRA_CLOTHING_SLOTS: &[u32] = &[
     0x8ac8_0303, // earrings
     0x05cb_9f45, // glasses
     0x05e4_7ca6, // eyewear
@@ -236,8 +249,17 @@ const NPC_CHEST_COVERING_SLOTS: &[u32] = &[
     0xb26e_035d, 0x1fa3_2872, 0xb6db_b95b, 0x70dd_e480, 0x0129_0b85,
 ];
 
-fn is_npc_clothing_slot(slot: u32) -> bool {
-    CLOTHING_SLOTS.contains(&slot) || NPC_EXTRA_CLOTHING_SLOTS.contains(&slot)
+fn is_body_slot(slot: u32) -> bool {
+    let b = BASE.load(Ordering::Relaxed);
+    if b == 0 || slot == 0 {
+        return false;
+    }
+    let f: extern "win64" fn(u32) -> u8 = unsafe { std::mem::transmute(b + RVA_IS_BODY_SLOT) };
+    f(slot) != 0
+}
+
+fn is_wearable_clothing_slot(slot: u32) -> bool {
+    (CLOTHING_SLOTS.contains(&slot) || EXTRA_CLOTHING_SLOTS.contains(&slot)) && !is_body_slot(slot)
 }
 
 fn is_npc_chest_covering_slot(slot: u32) -> bool {
@@ -270,17 +292,23 @@ static HAS_STORY: AtomicBool = AtomicBool::new(false);
 static HAS_NPC_WORK: AtomicBool = AtomicBool::new(false);
 static HAS_NPC_STORY: AtomicBool = AtomicBool::new(false);
 static IN_FRAME_TICK: AtomicBool = AtomicBool::new(false);
+static WAS_IN_SHOP: AtomicBool = AtomicBool::new(false);
 static FRAME_TICKS: AtomicU64 = AtomicU64::new(0);
 static LAST_RESOLVE_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_SCRIPT_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_STORY_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_WATCHDOG_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_CUSTOM_SCAN_MS: AtomicU64 = AtomicU64::new(0);
+static CUSTOM_EPOCH: AtomicU64 = AtomicU64::new(0);
+static CUSTOM_RECOVERIES: AtomicU32 = AtomicU32::new(0);
+static PLAYER_DIAG_LOGS: AtomicU32 = AtomicU32::new(0);
 static GEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 static WEARS_LAST: Mutex<Option<((u64, [u8; 12], u8, u32), Instant)>> = Mutex::new(None);
 const WEARS_RUN: Duration = Duration::from_millis(1000);
 
 type Pieces = Vec<(u32, u32)>;
+type ClothingList = Vec<(u32, u32, u32)>; // (item, variant, slot)
 static PIECES_SEEN: Mutex<Vec<((u32, u32), Pieces)>> = Mutex::new(Vec::new());
 static ASKED_LOOKS: Mutex<Vec<((u32, u32, u32), usize)>> = Mutex::new(Vec::new());
 static LUCIA_PEDS: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
@@ -293,8 +321,9 @@ struct StoryTarget {
     filed: u32,
     look_ptr: usize,
     raw_pieces: Option<Pieces>,
-    clothing: Option<Vec<(u32, u32, u32)>>, // (item, variant, slot)
+    clothing: Option<ClothingList>,
     captured_ms: u64,
+    captured_frame: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -302,13 +331,29 @@ struct ApplyStatus {
     epoch: u64,
     done: bool,
     attempts: u32,
+    busy_retries: u32,
     recoveries: u32,
     last_attempt_ms: u64,
 }
 
-static LATEST_STORY: Mutex<Option<StoryTarget>> = Mutex::new(None);
-static PED_TARGETS: Mutex<Vec<(usize, StoryTarget)>> = Mutex::new(Vec::new());
-static PED_STATUS: Mutex<Vec<(usize, ApplyStatus)>> = Mutex::new(Vec::new());
+impl ApplyStatus {
+    fn fresh(epoch: u64) -> Self {
+        Self { epoch, done: false, attempts: 0, busy_retries: 0, recoveries: 0, last_attempt_ms: 0 }
+    }
+}
+
+// Player protagonist outfit state — completely isolated from non-player clone LUCIA_MODEL peds
+// so clone peds spawned during gameplay, mirrors, or Map/Pause can NEVER evict or re-arm the player.
+static PLAYER_TARGET: Mutex<Option<StoryTarget>> = Mutex::new(None);
+static PLAYER_STATUS: Mutex<Option<(usize, ApplyStatus)>> = Mutex::new(None);
+static PLAYER_CUSTOM_CLOTHING: Mutex<Option<ClothingList>> = Mutex::new(None);
+
+// Fallback target captured during BUILD_PED (ped == 0) for initial save load / newly built peds.
+static INITIAL_BUILD_TARGET: Mutex<Option<StoryTarget>> = Mutex::new(None);
+
+// Non-player LUCIA_MODEL clone ped state (cutscene/mirror/UI clone peds).
+static CLONE_TARGETS: Mutex<Vec<(usize, StoryTarget)>> = Mutex::new(Vec::new());
+static CLONE_STATUS: Mutex<Vec<(usize, ApplyStatus)>> = Mutex::new(Vec::new());
 
 // Reverse NPC Outfit Preserver state (Mandy's mission/scene clothing transferred onto NPC Lucia).
 static NPC_LATEST_STORY: Mutex<Option<StoryTarget>> = Mutex::new(None);
@@ -551,6 +596,31 @@ fn has_lucia_body(pieces: &[(u32, u32)]) -> bool {
     pieces.iter().any(|&(c, _)| LUCIA_BODY.contains(&c))
 }
 
+/// True when `pieces` contains any of Lucia's actual head/torso/leg/eye/hand meshes
+/// (i.e. `LUCIA_BODY` minus the 3 shared nude/invisible-underlayer pieces that the game's
+/// outfit composer frequently attaches even onto pure Mandy custom outfits).
+fn has_lucia_core_body(pieces: &[(u32, u32)]) -> bool {
+    pieces.iter().any(|&(c, _)| LUCIA_BODY.contains(&c) && !LUCIA_NUDE_OR_INVIS.contains(&c))
+}
+
+/// True when `clothing` is Mandy's default crop-top + jean-shorts + gold-necklace look.
+fn is_mandy_default_look(clothing: &[(u32, u32, u32)]) -> bool {
+    let has = |id: u32| clothing.iter().any(|&(ci, _, _)| ci == id);
+    has(MANDY_DEFAULT_TANK) && has(MANDY_DEFAULT_SHORTS) && has(MANDY_DEFAULT_NECKLACE)
+}
+
+fn is_mandy_default_worn(cur: &[WornPiece]) -> bool {
+    let has = |id: u32| cur.iter().any(|w| w.item == id);
+    has(MANDY_DEFAULT_TANK) && has(MANDY_DEFAULT_SHORTS) && has(MANDY_DEFAULT_NECKLACE)
+}
+
+fn diag_player(args: std::fmt::Arguments) {
+    let n = PLAYER_DIAG_LOGS.fetch_add(1, Ordering::Relaxed);
+    if n < 250 {
+        log::line(args);
+    }
+}
+
 /// Calls the game's look composer (under `RVA_COMPOSER_LOCK`) to enumerate `(item, variant)` pairs.
 /// Must NOT be called while holding `RVA_NATIVES_LOCK`.
 fn look_pieces(asked: u64) -> Option<Pieces> {
@@ -614,30 +684,133 @@ fn look_pieces(asked: u64) -> Option<Pieces> {
 }
 
 fn item_def_ptr(item: u32) -> usize {
-    let f: extern "win64" fn(u8, u32) -> usize = unsafe { std::mem::transmute(at(RVA_ITEM_DEF)) };
+    let b = BASE.load(Ordering::Relaxed);
+    if b == 0 {
+        return 0;
+    }
+    let f: extern "win64" fn(u8, u32) -> usize = unsafe { std::mem::transmute(b + RVA_ITEM_DEF) };
     f(0, item)
 }
 
+/// Lock-free `ItemDef` slot lookup with up to 4 hops of `+0x04` parent inheritance when `+0x18 == 0`.
 fn item_def_slot(item: u32) -> Option<u32> {
-    let def = item_def_ptr(item);
-    if def < 0x1_0000 {
-        return None;
+    let mut cur = item;
+    for hop in 0..4 {
+        let def = item_def_ptr(cur);
+        if def < 0x1_0000 {
+            return if hop > 0 && KNOWN_EXTRA_CLOTHING.contains(&item) {
+                Some(0)
+            } else {
+                None
+            };
+        }
+        let slot = mem::u32(def + 0x18)?;
+        if slot != 0 {
+            return Some(slot);
+        }
+        let parent = mem::u32(def + 0x04).unwrap_or(0);
+        if parent == 0 || parent == cur {
+            return Some(0);
+        }
+        cur = parent;
     }
-    mem::u32(def + 0x18)
+    Some(0)
 }
 
 fn item_def_exists(item: u32) -> bool {
     item_def_ptr(item) >= 0x1_0000
 }
 
-fn is_clothing_piece_for(item: u32, slot: u32, excluded_body: &[u32], allow_npc_extra: bool) -> bool {
+fn is_clothing_piece_for(item: u32, slot: u32, excluded_body: &[u32]) -> bool {
     if excluded_body.contains(&item) {
         return false;
     }
-    if allow_npc_extra && NPC_EXTRA_CLOTHING_SLOTS.contains(&slot) {
+    if is_body_slot(slot) {
+        return false;
+    }
+    CLOTHING_SLOTS.contains(&slot)
+        || EXTRA_CLOTHING_SLOTS.contains(&slot)
+        || KNOWN_EXTRA_CLOTHING.contains(&item)
+}
+
+/// Lock-free extraction of wearable clothing from a piece list (never touches `RVA_COMPOSER_LOCK`).
+fn extract_clothing_from_pieces(
+    raw: &[(u32, u32)],
+    excluded_body: &[u32],
+    also_exclude_mandy: bool,
+) -> (ClothingList, usize, Vec<String>) {
+    let mut missing = 0usize;
+    let mut kept = Vec::new();
+    let mut summary = Vec::new();
+    for &(item, variant) in raw {
+        if excluded_body.contains(&item) || (also_exclude_mandy && MANDY_BODY.contains(&item)) {
+            summary.push(format!("{item:08x}:{variant:08x}[BODY->skip]"));
+            continue;
+        }
+        match item_def_slot(item) {
+            None => {
+                missing += 1;
+            }
+            Some(slot) => {
+                if is_clothing_piece_for(item, slot, excluded_body) {
+                    kept.push((item, variant, slot));
+                    summary.push(format!("{item:08x}:{variant:08x}[slot={slot:08x}->KEEP]"));
+                } else {
+                    summary.push(format!("{item:08x}:{variant:08x}[slot={slot:08x}->skip]"));
+                }
+            }
+        }
+    }
+    (kept, missing, summary)
+}
+
+/// Lock-free extraction of wearable clothing from a live ped's `worn()` list.
+fn extract_worn_clothing(cur: &[WornPiece]) -> ClothingList {
+    cur.iter()
+        .filter(|w| {
+            !LUCIA_BODY.contains(&w.item)
+                && !MANDY_BODY.contains(&w.item)
+                && (is_wearable_clothing_slot(w.slot) || KNOWN_EXTRA_CLOTHING.contains(&w.item))
+        })
+        .map(|w| (w.item, w.variant, w.slot))
+        .collect()
+}
+
+/// Lock-free resolution of `t.clothing` from `t.raw_pieces` via `RVA_ITEM_DEF` + `RVA_IS_BODY_SLOT`.
+/// Safe to call from `outfit_entered`, `build_entered`, `every_frame_tick`, AND `script_tick`.
+fn resolve_clothing_from_raw(
+    t: &mut StoryTarget,
+    now: u64,
+    excluded_body: &[u32],
+    also_exclude_mandy: bool,
+    tag: &str,
+) -> bool {
+    if t.clothing.is_some() {
         return true;
     }
-    CLOTHING_SLOTS.contains(&slot) || KNOWN_EXTRA_CLOTHING.contains(&item)
+    let Some(ref raw) = t.raw_pieces else {
+        return false;
+    };
+    let (kept, missing, summary) = extract_clothing_from_pieces(raw, excluded_body, also_exclude_mandy);
+    let elapsed_frames = FRAME_TICKS.load(Ordering::Relaxed).saturating_sub(t.captured_frame);
+    if missing > 0 && now.saturating_sub(t.captured_ms) < 3500 && elapsed_frames < 210 {
+        return false;
+    }
+    if missing > 0 && elapsed_frames < 60 && now.saturating_sub(t.captured_ms) < 15_000 {
+        return false;
+    }
+    log::line(format_args!(
+        "{tag} resolved (epoch={} id={:#010x} filed={:#010x} total={} kept={} missing={}): {}",
+        t.epoch,
+        t.id,
+        t.filed,
+        raw.len(),
+        kept.len(),
+        missing,
+        summary.join(" ")
+    ));
+    t.clothing = Some(kept);
+    true
 }
 
 /// Persists a 16-byte copy of a captured look (deduplicated by `(model_num, id, filed)`) and asks
@@ -668,97 +841,176 @@ fn persist_and_ask_look_for_model(model_num: u32, orig_appearance: u64, id: u32,
     ptr
 }
 
-/// Reuses already-resolved clothing pieces if `(id, filed)` was seen before, avoiding re-resolve latency.
-fn cached_clothing_in(
-    latest_mtx: &Mutex<Option<StoryTarget>>,
-    targets_mtx: &Mutex<Vec<(usize, StoryTarget)>>,
-    id: u32,
-    filed: u32,
-) -> Option<Vec<(u32, u32, u32)>> {
-    if let Ok(latest) = latest_mtx.lock() {
-        if let Some(ref t) = *latest {
-            if t.id == id && t.filed == filed {
-                if let Some(ref c) = t.clothing {
-                    return Some(c.clone());
-                }
-            }
-        }
-    }
-    if let Ok(map) = targets_mtx.lock() {
-        for (_, t) in map.iter() {
-            if t.id == id && t.filed == filed {
-                if let Some(ref c) = t.clothing {
-                    return Some(c.clone());
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Resets apply completion state for `ped` (or all tracked peds when `ped == 0`) so story clothes re-apply.
+/// Resets apply completion state for `ped` (or all tracked peds when `ped == 0`) in a per-ped map.
 fn rearm_status_in(status_mtx: &Mutex<Vec<(usize, ApplyStatus)>>, ped: usize) {
     if let Ok(mut st) = status_mtx.lock() {
         if ped == 0 {
             for (_, s) in st.iter_mut() {
                 s.done = false;
                 s.attempts = 0;
+                s.busy_retries = 0;
             }
         } else if let Some((_, s)) = st.iter_mut().find(|(p, _)| *p == ped) {
             s.done = false;
             s.attempts = 0;
+            s.busy_retries = 0;
         }
     }
 }
 
-/// Records a captured Lucia story/mission look (e.g. prison jumpsuit) to be applied onto Mandy's body.
-/// ALWAYS advances `epoch` and re-arms apply state because the caller is about to replace `regs.rdx`
-/// with `MANDY_LOOK`, which resets the ped back to Mandy's default clothes even when `(id, filed)`
-/// matches the previous look.
-fn capture_story_look(ped: usize, orig_appearance: u64, pre_pieces: Option<Pieces>) {
+fn rearm_player_status() {
+    if let Ok(mut st) = PLAYER_STATUS.lock() {
+        if let Some((_, ref mut s)) = *st {
+            s.done = false;
+            s.attempts = 0;
+            s.busy_retries = 0;
+            s.last_attempt_ms = 0;
+        }
+    }
+}
+
+fn arm_player_target_from_custom(clothing: ClothingList, reason: &str) {
+    if clothing.is_empty() || is_mandy_default_look(&clothing) {
+        return;
+    }
+    let now = log::ms();
+    let epoch = GEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let count = clothing.len();
+    let target = StoryTarget {
+        epoch,
+        id: 0,
+        filed: 0,
+        look_ptr: 0,
+        raw_pieces: None,
+        clothing: Some(clothing),
+        captured_ms: now,
+        captured_frame: FRAME_TICKS.load(Ordering::Relaxed),
+    };
+    if let Ok(mut pt) = PLAYER_TARGET.lock() {
+        *pt = Some(target);
+    }
+    if let Ok(mut ps) = PLAYER_STATUS.lock() {
+        *ps = None;
+    }
+    HAS_STORY.store(true, Ordering::Release);
+    HAS_WORK.store(true, Ordering::Release);
+    log::line(format_args!("player-custom: armed restore target (epoch={epoch}, {count} pieces, reason={reason})"));
+}
+
+fn build_story_target(
+    model_num: u32,
+    orig_appearance: u64,
+    pre_pieces: Option<Pieces>,
+    excluded_body: &[u32],
+    also_exclude_mandy: bool,
+    tag: &str,
+) -> (StoryTarget, u32) {
     let id = mem::u32(orig_appearance as usize).unwrap_or(0);
     let filed = mem::u32(orig_appearance as usize + 4).unwrap_or(0);
     let kind = mem::u32(orig_appearance as usize + 8).unwrap_or(0);
-    let lucia_num = LUCIA_NUMBER.load(Ordering::Relaxed) as u32;
-    let look_ptr = persist_and_ask_look_for_model(lucia_num, orig_appearance, id, filed);
-    let cached_clothing = cached_clothing_in(&LATEST_STORY, &PED_TARGETS, id, filed);
+    let look_ptr = persist_and_ask_look_for_model(model_num, orig_appearance, id, filed);
     let raw_pieces = pre_pieces
         .filter(|p| !p.is_empty())
         .or_else(|| look_pieces(orig_appearance).filter(|p| !p.is_empty()));
     let now = log::ms();
-
     let epoch = GEN_SEQ.fetch_add(1, Ordering::Relaxed);
-    let cached_len = cached_clothing.as_ref().map_or(0, |c| c.len());
-    let target = StoryTarget {
+    let mut target = StoryTarget {
         epoch,
         id,
         filed,
         look_ptr,
         raw_pieces,
-        clothing: cached_clothing,
+        clothing: None,
         captured_ms: now,
+        captured_frame: FRAME_TICKS.load(Ordering::Relaxed),
     };
+    // Lock-free immediate resolution so clothing is ready at T+0ms even while paused/in Map.
+    resolve_clothing_from_raw(&mut target, now, excluded_body, also_exclude_mandy, tag);
+    (target, kind)
+}
+
+/// Captures a Lucia story/mission look applied directly onto the live `player_ped`.
+/// Protects against poisoning `PLAYER_TARGET` with Mandy's default crop-top + shorts sync look
+/// when a non-default story or custom outfit is already active.
+fn capture_player_story_look(ped: usize, orig_appearance: u64, pre_pieces: Option<Pieces>, caller_rva: u64) {
+    let lucia_num = LUCIA_NUMBER.load(Ordering::Relaxed) as u32;
+    let (target, kind) = build_story_target(lucia_num, orig_appearance, pre_pieces, &LUCIA_BODY, true, "story-look");
+
+    // Check for the known kind==3 sync look carrying Lucia body + Mandy's default tank/shorts/necklace.
+    if target.clothing.as_deref().is_some_and(is_mandy_default_look) {
+        let has_non_default_target = PLAYER_TARGET
+            .lock()
+            .ok()
+            .is_some_and(|pt| pt.as_ref().is_some_and(|t| !t.clothing.as_deref().is_some_and(is_mandy_default_look)));
+        if has_non_default_target {
+            rearm_player_status();
+            HAS_STORY.store(true, Ordering::Release);
+            HAS_WORK.store(true, Ordering::Release);
+            diag_player(format_args!(
+                "player-outfit: ignored Mandy-default sync look (ped={ped:#x} caller=+{caller_rva:#x} id={:#010x} kind={kind:#x}); re-arming existing player target",
+                target.id
+            ));
+            return;
+        }
+        let saved_custom = PLAYER_CUSTOM_CLOTHING.lock().ok().and_then(|c| c.clone());
+        if let Some(custom) = saved_custom.filter(|c| !c.is_empty() && !is_mandy_default_look(c)) {
+            arm_player_target_from_custom(custom, "mandy-default-sync-look");
+            diag_player(format_args!(
+                "player-outfit: ignored Mandy-default sync look (ped={ped:#x} caller=+{caller_rva:#x} id={:#010x} kind={kind:#x}); restoring custom outfit",
+                target.id
+            ));
+            return;
+        }
+    }
+
+    let raw_len = target.raw_pieces.as_ref().map_or(0, |p| p.len());
+    let resolved_len = target.clothing.as_ref().map_or(0, |c| c.len());
+    let (epoch, id, filed) = (target.epoch, target.id, target.filed);
+    if let Ok(mut pt) = PLAYER_TARGET.lock() {
+        *pt = Some(target);
+    }
+    if let Ok(mut ps) = PLAYER_STATUS.lock() {
+        *ps = Some((ped, ApplyStatus::fresh(epoch)));
+    }
+    log::line(format_args!(
+        "story-look captured [player] (epoch={epoch} ped={ped:#x} caller=+{caller_rva:#x} id={id:#010x} filed={filed:#010x} kind={kind:#x} initial_pieces={raw_len} resolved_clothing={resolved_len})"
+    ));
+    HAS_STORY.store(true, Ordering::Release);
+    HAS_WORK.store(true, Ordering::Release);
+}
+
+/// Captures a Lucia look on a non-player `LUCIA_MODEL` ped (clone/cutscene/pre-promotion ped)
+/// or during `BUILD_PED` (`ped == 0`). NEVER overwrites or re-arms an already-active `player_ped`.
+fn capture_clone_or_build_story_look(ped: usize, orig_appearance: u64, pre_pieces: Option<Pieces>, caller_rva: u64) {
+    let lucia_num = LUCIA_NUMBER.load(Ordering::Relaxed) as u32;
+    let (target, kind) = build_story_target(lucia_num, orig_appearance, pre_pieces, &LUCIA_BODY, true, "story-look");
+    let raw_len = target.raw_pieces.as_ref().map_or(0, |p| p.len());
+    let resolved_len = target.clothing.as_ref().map_or(0, |c| c.len());
+    let (epoch, id, filed) = (target.epoch, target.id, target.filed);
 
     if ped != 0 {
-        if let Ok(mut map) = PED_TARGETS.lock() {
+        if let Ok(mut map) = CLONE_TARGETS.lock() {
             if let Some(slot) = map.iter_mut().find(|(p, _)| *p == ped) {
-                slot.1 = target.clone();
+                slot.1 = target;
             } else {
                 if map.len() >= 16 {
                     map.remove(0);
                 }
-                map.push((ped, target.clone()));
+                map.push((ped, target));
             }
         }
+        rearm_status_in(&CLONE_STATUS, ped);
+        log::line(format_args!(
+            "story-look captured [clone] (epoch={epoch} ped={ped:#x} caller=+{caller_rva:#x} id={id:#010x} filed={filed:#010x} kind={kind:#x} initial_pieces={raw_len} resolved_clothing={resolved_len})"
+        ));
+    } else {
+        if let Ok(mut init) = INITIAL_BUILD_TARGET.lock() {
+            *init = Some(target);
+        }
+        log::line(format_args!(
+            "story-look captured [build] (epoch={epoch} caller=+{caller_rva:#x} id={id:#010x} filed={filed:#010x} kind={kind:#x} initial_pieces={raw_len} resolved_clothing={resolved_len})"
+        ));
     }
-    if let Ok(mut latest) = LATEST_STORY.lock() {
-        *latest = Some(target.clone());
-    }
-    rearm_status_in(&PED_STATUS, ped);
-    log::line(format_args!(
-        "story-look captured (epoch={epoch} ped={ped:#x} id={id:#010x} filed={filed:#010x} kind={kind:#x} initial_pieces={} cached_clothing={cached_len})",
-        target.raw_pieces.as_ref().map_or(0, |p| p.len())
-    ));
     HAS_STORY.store(true, Ordering::Release);
     HAS_WORK.store(true, Ordering::Release);
 }
@@ -766,28 +1018,11 @@ fn capture_story_look(ped: usize, orig_appearance: u64, pre_pieces: Option<Piece
 /// Reverse NPC Outfit Preserver: captures an NPC Mandy scene/mission look (e.g. Pipeworks)
 /// so its wearable clothing pieces are applied onto NPC Lucia's body.
 fn capture_npc_story_look(ped: usize, orig_appearance: u64, pre_pieces: Option<Pieces>) {
-    let id = mem::u32(orig_appearance as usize).unwrap_or(0);
-    let filed = mem::u32(orig_appearance as usize + 4).unwrap_or(0);
-    let kind = mem::u32(orig_appearance as usize + 8).unwrap_or(0);
     let mandy_num = MANDY_NUMBER.load(Ordering::Relaxed) as u32;
-    let look_ptr = persist_and_ask_look_for_model(mandy_num, orig_appearance, id, filed);
-    let cached_clothing = cached_clothing_in(&NPC_LATEST_STORY, &NPC_PED_TARGETS, id, filed);
-    let raw_pieces = pre_pieces
-        .filter(|p| !p.is_empty())
-        .or_else(|| look_pieces(orig_appearance).filter(|p| !p.is_empty()));
-    let now = log::ms();
-
-    let epoch = GEN_SEQ.fetch_add(1, Ordering::Relaxed);
-    let cached_len = cached_clothing.as_ref().map_or(0, |c| c.len());
-    let target = StoryTarget {
-        epoch,
-        id,
-        filed,
-        look_ptr,
-        raw_pieces,
-        clothing: cached_clothing,
-        captured_ms: now,
-    };
+    let (target, kind) = build_story_target(mandy_num, orig_appearance, pre_pieces, &MANDY_BODY, false, "npc-story-look");
+    let raw_len = target.raw_pieces.as_ref().map_or(0, |p| p.len());
+    let resolved_len = target.clothing.as_ref().map_or(0, |c| c.len());
+    let (epoch, id, filed) = (target.epoch, target.id, target.filed);
 
     if ped != 0 {
         if let Ok(mut map) = NPC_PED_TARGETS.lock() {
@@ -802,12 +1037,11 @@ fn capture_npc_story_look(ped: usize, orig_appearance: u64, pre_pieces: Option<P
         }
     }
     if let Ok(mut latest) = NPC_LATEST_STORY.lock() {
-        *latest = Some(target.clone());
+        *latest = Some(target);
     }
     rearm_status_in(&NPC_PED_STATUS, ped);
     log::line(format_args!(
-        "npc-story-look captured (epoch={epoch} ped={ped:#x} id={id:#010x} filed={filed:#010x} kind={kind:#x} initial_pieces={} cached_clothing={cached_len})",
-        target.raw_pieces.as_ref().map_or(0, |p| p.len())
+        "npc-story-look captured (epoch={epoch} ped={ped:#x} id={id:#010x} filed={filed:#010x} kind={kind:#x} initial_pieces={raw_len} resolved_clothing={resolved_len})"
     ));
     HAS_NPC_STORY.store(true, Ordering::Release);
     HAS_NPC_WORK.store(true, Ordering::Release);
@@ -850,8 +1084,8 @@ fn note_lucia_ped(ped: usize, caller_rva: u64) {
 
 /// Decides whether `appearance` should be replaced by Mandy's look (`Some(mandy_look)`), or left
 /// untouched (`None`, e.g. single overlay pieces kind 1, Mandy's own looks, or composed outfits
-/// that already hold Mandy's body without Lucia's body).
-/// Returns `(replacement_look, pre_read_pieces)`.
+/// that already hold Mandy's body without Lucia's core body meshes).
+/// Returns `(replacement_look, pre_read_pieces)`. Pure / read-only (safe to call from `dress_called`).
 fn should_swap_lucia(appearance: u64) -> (Option<u64>, Option<Pieces>) {
     if appearance < 0x1_0000 || !ensure_ready() {
         return (None, None);
@@ -871,9 +1105,9 @@ fn should_swap_lucia(appearance: u64) -> (Option<u64>, Option<Pieces>) {
     if kind_byte == 3 {
         let pieces = look_pieces(appearance);
         if let Some(ref p) = pieces {
-            if has_mandy_body(p) && !has_lucia_body(p) {
-                // Already Mandy wearing her outfit (including our atomic story jumpsuit!).
-                return (None, None);
+            if has_mandy_body(p) && !has_lucia_core_body(p) {
+                // Already Mandy wearing her outfit (even if shared nude/invis-bra hashes are attached).
+                return (None, pieces);
             }
         }
         return (Some(MANDY_LOOK.load(Ordering::Relaxed) as u64), pieces);
@@ -954,27 +1188,116 @@ unsafe extern "C" fn outfit_entered(regs: *mut Regs) {
     };
     let lucia_rec = LUCIA_RECORD.load(Ordering::Relaxed) as u64;
     let mandy_rec = MANDY_RECORD.load(Ordering::Relaxed) as u64;
+    let caller_rva = regs.ret.wrapping_sub(BASE.load(Ordering::Relaxed) as u64);
     if lucia_rec != 0 && record == lucia_rec {
         let ped = regs.rcx as usize;
-        note_lucia_ped(ped, regs.ret.wrapping_sub(BASE.load(Ordering::Relaxed) as u64));
+        note_lucia_ped(ped, caller_rva);
+        let is_player = player_ped() == Some(ped);
         let (swap_to, pre_pieces) = should_swap_lucia(regs.rdx);
         if let Some(mandy_look) = swap_to {
             ensure_mandy_files_this_session();
             let orig = regs.rdx;
-            capture_story_look(ped, orig, pre_pieces);
+            if is_player {
+                capture_player_story_look(ped, orig, pre_pieces, caller_rva);
+            } else {
+                capture_clone_or_build_story_look(ped, orig, pre_pieces, caller_rva);
+            }
             regs.rdx = mandy_look;
-        } else if regs.rdx >= 0x1_0000
-            && HAS_STORY.load(Ordering::Acquire)
-            && mem::u32(regs.rdx as usize + 4).map(|f| f as usize) == Some(MANDY_FILED.load(Ordering::Relaxed))
-        {
-            // Game directly re-applied Mandy's default look (e.g. cutscene re-dress); re-arm story outfit.
-            rearm_status_in(&PED_STATUS, ped);
-            HAS_WORK.store(true, Ordering::Release);
-            log::line(format_args!("mandy-look re-applied on ped={ped:#x}; re-arming active story outfit"));
+        } else if regs.rdx >= 0x1_0000 {
+            let id = mem::u32(regs.rdx as usize).unwrap_or(0);
+            let filed = mem::u32(regs.rdx as usize + 4).unwrap_or(0);
+            let kind = mem::u32(regs.rdx as usize + 8).unwrap_or(0);
+            let kind_byte = (kind & 0xf) as u8;
+            let mandy_filed = MANDY_FILED.load(Ordering::Relaxed);
+            if mandy_filed != 0 && filed as usize == mandy_filed {
+                if is_player {
+                    if crate::undress::in_shop_or_wardrobe(log::ms()) {
+                        diag_player(format_args!(
+                            "player-outfit: mandy-look in shop/wardrobe (ped={ped:#x} caller=+{caller_rva:#x} id={id:#010x}); ignored"
+                        ));
+                    } else if PLAYER_TARGET.lock().ok().is_some_and(|pt| pt.is_some()) {
+                        rearm_player_status();
+                        HAS_WORK.store(true, Ordering::Release);
+                        log::line(format_args!(
+                            "mandy-look re-applied on player ped={ped:#x} (caller=+{caller_rva:#x}); re-arming active story outfit"
+                        ));
+                    } else {
+                        let custom = PLAYER_CUSTOM_CLOTHING.lock().ok().and_then(|c| c.clone());
+                        if let Some(custom) = custom.filter(|c| !c.is_empty() && !is_mandy_default_look(c)) {
+                            arm_player_target_from_custom(custom, "mandy-look-reapply");
+                            diag_player(format_args!(
+                                "player-outfit: mandy-look re-applied (ped={ped:#x} caller=+{caller_rva:#x}); restoring custom outfit"
+                            ));
+                        } else {
+                            diag_player(format_args!(
+                                "player-outfit: mandy-look applied (ped={ped:#x} caller=+{caller_rva:#x}); no active story/custom outfit"
+                            ));
+                        }
+                    }
+                } else if HAS_STORY.load(Ordering::Acquire) {
+                    rearm_status_in(&CLONE_STATUS, ped);
+                    HAS_WORK.store(true, Ordering::Release);
+                    log::line(format_args!(
+                        "mandy-look re-applied on clone ped={ped:#x} (caller=+{caller_rva:#x}); re-arming clone"
+                    ));
+                }
+            } else if kind_byte == 3 && is_player {
+                if let Some(ref pieces) = pre_pieces {
+                    let (clothes, missing, _) = extract_clothing_from_pieces(pieces, &LUCIA_BODY, true);
+                    let in_shop = crate::undress::in_shop_or_wardrobe(log::ms());
+                    if !clothes.is_empty() && is_mandy_default_look(&clothes) && !in_shop {
+                        let has_non_default_target = PLAYER_TARGET
+                            .lock()
+                            .ok()
+                            .is_some_and(|pt| pt.as_ref().is_some_and(|t| !t.clothing.as_deref().is_some_and(is_mandy_default_look)));
+                        if has_non_default_target {
+                            rearm_player_status();
+                            HAS_WORK.store(true, Ordering::Release);
+                            diag_player(format_args!(
+                                "player-outfit: Mandy-default kind=3 look (ped={ped:#x} caller=+{caller_rva:#x} id={id:#010x}); re-arming story target"
+                            ));
+                        } else {
+                            let custom = PLAYER_CUSTOM_CLOTHING.lock().ok().and_then(|c| c.clone());
+                            if let Some(custom) = custom.filter(|c| !c.is_empty() && !is_mandy_default_look(c)) {
+                                arm_player_target_from_custom(custom, "mandy-default-kind3");
+                                diag_player(format_args!(
+                                    "player-outfit: Mandy-default kind=3 look (ped={ped:#x} caller=+{caller_rva:#x} id={id:#010x}); restoring custom outfit"
+                                ));
+                            }
+                        }
+                    } else if !clothes.is_empty() || missing == 0 {
+                        // Valid player Mandy outfit passed through: supersedes any older story target.
+                        if let Ok(mut pt) = PLAYER_TARGET.lock() {
+                            *pt = None;
+                        }
+                        if let Ok(mut ps) = PLAYER_STATUS.lock() {
+                            *ps = None;
+                        }
+                        CUSTOM_RECOVERIES.store(0, Ordering::Relaxed);
+                        let count = clothes.len();
+                        if let Ok(mut custom) = PLAYER_CUSTOM_CLOTHING.lock() {
+                            if clothes.is_empty() || is_mandy_default_look(&clothes) {
+                                *custom = None;
+                            } else {
+                                *custom = Some(clothes);
+                                CUSTOM_EPOCH.store(GEN_SEQ.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+                            }
+                        }
+                        diag_player(format_args!(
+                            "player-outfit: passed Mandy kind=3 (ped={ped:#x} caller=+{caller_rva:#x} id={id:#010x} filed={filed:#010x} pieces={} clothes={count}); cleared stale story target",
+                            pieces.len()
+                        ));
+                    }
+                }
+            } else if is_player {
+                diag_player(format_args!(
+                    "player-outfit: pass-through (ped={ped:#x} caller=+{caller_rva:#x} id={id:#010x} filed={filed:#010x} kind={kind:#x})"
+                ));
+            }
         }
     } else if mandy_rec != 0 && record == mandy_rec {
         let ped = regs.rcx;
-        note_mandy_ped(ped as usize, regs.ret.wrapping_sub(BASE.load(Ordering::Relaxed) as u64));
+        note_mandy_ped(ped as usize, caller_rva);
         swap_npc_mandy(regs, "dressed", ped);
     }
 }
@@ -985,12 +1308,13 @@ unsafe extern "C" fn build_entered(regs: *mut Regs) {
     let number = (regs.rcx as u32 & NO_MODEL) as usize;
     let lucia_num = LUCIA_NUMBER.load(Ordering::Relaxed);
     let mandy_num = MANDY_NUMBER.load(Ordering::Relaxed);
+    let caller_rva = regs.ret.wrapping_sub(BASE.load(Ordering::Relaxed) as u64);
     if lucia_num != NO_MODEL as usize && number == lucia_num {
         let (swap_to, pre_pieces) = should_swap_lucia(regs.rdx);
         if let Some(mandy_look) = swap_to {
             ensure_mandy_files_this_session();
             let orig = regs.rdx;
-            capture_story_look(0, orig, pre_pieces);
+            capture_clone_or_build_story_look(0, orig, pre_pieces, caller_rva);
             regs.rdx = mandy_look;
         }
     } else if mandy_num != NO_MODEL as usize && number == mandy_num {
@@ -1066,14 +1390,23 @@ unsafe extern "C" fn create_entered(_regs: *mut Regs) {
     if let Ok(mut peds) = MANDY_PEDS.lock() {
         peds.clear();
     }
-    if let Ok(mut targets) = PED_TARGETS.lock() {
+    if let Ok(mut pt) = PLAYER_TARGET.lock() {
+        *pt = None;
+    }
+    if let Ok(mut ps) = PLAYER_STATUS.lock() {
+        *ps = None;
+    }
+    if let Ok(mut custom) = PLAYER_CUSTOM_CLOTHING.lock() {
+        *custom = None;
+    }
+    if let Ok(mut init) = INITIAL_BUILD_TARGET.lock() {
+        *init = None;
+    }
+    if let Ok(mut targets) = CLONE_TARGETS.lock() {
         targets.clear();
     }
-    if let Ok(mut status) = PED_STATUS.lock() {
+    if let Ok(mut status) = CLONE_STATUS.lock() {
         status.clear();
-    }
-    if let Ok(mut latest) = LATEST_STORY.lock() {
-        *latest = None;
     }
     if let Ok(mut targets) = NPC_PED_TARGETS.lock() {
         targets.clear();
@@ -1084,67 +1417,86 @@ unsafe extern "C" fn create_entered(_regs: *mut Regs) {
     if let Ok(mut latest) = NPC_LATEST_STORY.lock() {
         *latest = None;
     }
+    WAS_IN_SHOP.store(false, Ordering::Relaxed);
+    LAST_CUSTOM_SCAN_MS.store(0, Ordering::Relaxed);
+    CUSTOM_EPOCH.store(0, Ordering::Relaxed);
+    CUSTOM_RECOVERIES.store(0, Ordering::Relaxed);
+    PLAYER_DIAG_LOGS.store(0, Ordering::Relaxed);
     HAS_STORY.store(false, Ordering::Release);
     HAS_WORK.store(false, Ordering::Release);
     HAS_NPC_STORY.store(false, Ordering::Release);
     HAS_NPC_WORK.store(false, Ordering::Release);
 }
 
-/// Resolves a single `StoryTarget`'s pieces and clothing allowlist (called outside `RVA_NATIVES_LOCK`).
-fn resolve_one_target(t: &mut StoryTarget, now: u64, excluded_body: &[u32], allow_npc_extra: bool, tag: &str) {
-    if t.clothing.is_some() {
-        return;
-    }
-    if t.raw_pieces.is_none() {
-        if let Some(p) = look_pieces(t.look_ptr as u64) {
-            if !p.is_empty() {
-                t.raw_pieces = Some(p);
-            }
-        }
-    }
-    let Some(ref raw) = t.raw_pieces else {
-        return;
-    };
-    let mut missing = 0usize;
-    let mut kept = Vec::new();
-    let mut summary = Vec::new();
-    for &(item, variant) in raw {
-        if excluded_body.contains(&item) {
-            summary.push(format!("{item:08x}:{variant:08x}[BODY->skip]"));
-            continue;
-        }
-        match item_def_slot(item) {
-            None => {
-                missing += 1;
-            }
-            Some(slot) => {
-                if is_clothing_piece_for(item, slot, excluded_body, allow_npc_extra) {
-                    kept.push((item, variant, slot));
-                    summary.push(format!("{item:08x}:{variant:08x}[slot={slot:08x}->KEEP]"));
-                } else {
-                    summary.push(format!("{item:08x}:{variant:08x}[slot={slot:08x}->skip]"));
+/// Resolves an `Option<StoryTarget>` outside `RVA_NATIVES_LOCK` without holding any mutex across `look_pieces`.
+fn resolve_option_target_in(
+    mtx: &Mutex<Option<StoryTarget>>,
+    now: u64,
+    excluded_body: &[u32],
+    also_exclude_mandy: bool,
+    tag: &str,
+) {
+    let need_pieces = mtx.lock().ok().and_then(|g| {
+        g.as_ref()
+            .filter(|t| t.clothing.is_none() && t.raw_pieces.is_none() && t.look_ptr != 0)
+            .map(|t| (t.epoch, t.look_ptr))
+    });
+    if let Some((epoch, look_ptr)) = need_pieces {
+        if let Some(p) = look_pieces(look_ptr as u64).filter(|p| !p.is_empty()) {
+            if let Ok(mut g) = mtx.lock() {
+                if let Some(ref mut t) = *g {
+                    if t.epoch == epoch && t.raw_pieces.is_none() {
+                        t.raw_pieces = Some(p);
+                    }
                 }
             }
         }
     }
-    if missing > 0 && now.saturating_sub(t.captured_ms) < 3500 {
-        return;
+    if let Ok(mut g) = mtx.lock() {
+        if let Some(ref mut t) = *g {
+            resolve_clothing_from_raw(t, now, excluded_body, also_exclude_mandy, tag);
+        }
     }
-    log::line(format_args!(
-        "{tag} resolved (epoch={} id={:#010x} filed={:#010x} total={} kept={} missing={}): {}",
-        t.epoch,
-        t.id,
-        t.filed,
-        raw.len(),
-        kept.len(),
-        missing,
-        summary.join(" ")
-    ));
-    t.clothing = Some(kept);
+}
+
+/// Resolves a `Vec<(usize, StoryTarget)>` outside `RVA_NATIVES_LOCK` without holding any mutex across `look_pieces`.
+fn resolve_vec_targets_in(
+    mtx: &Mutex<Vec<(usize, StoryTarget)>>,
+    now: u64,
+    excluded_body: &[u32],
+    also_exclude_mandy: bool,
+    tag: &str,
+) {
+    let need_pieces: Vec<(usize, u64, usize)> = mtx
+        .lock()
+        .ok()
+        .map(|g| {
+            g.iter()
+                .filter(|(_, t)| t.clothing.is_none() && t.raw_pieces.is_none() && t.look_ptr != 0)
+                .map(|&(ped, ref t)| (ped, t.epoch, t.look_ptr))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (ped, epoch, look_ptr) in need_pieces {
+        if let Some(p) = look_pieces(look_ptr as u64).filter(|p| !p.is_empty()) {
+            if let Ok(mut g) = mtx.lock() {
+                if let Some((_, t)) = g.iter_mut().find(|(k, _)| *k == ped) {
+                    if t.epoch == epoch && t.raw_pieces.is_none() {
+                        t.raw_pieces = Some(p);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(mut g) = mtx.lock() {
+        for (_, t) in g.iter_mut() {
+            resolve_clothing_from_raw(t, now, excluded_body, also_exclude_mandy, tag);
+        }
+    }
 }
 
 /// Every-frame hook (outside `RVA_NATIVES_LOCK`): safely calls `look_pieces` + `item_def_slot`
-/// to resolve captured story looks once their files finish streaming.
+/// to resolve any captured story looks whose `raw_pieces` were not yet available at capture time.
 unsafe extern "C" fn every_frame_tick(_regs: *mut Regs) {
     if FRAME_TICKS.fetch_add(1, Ordering::Relaxed) == 0 {
         log::line(format_args!("every-frame hook running"));
@@ -1160,28 +1512,13 @@ unsafe extern "C" fn every_frame_tick(_regs: *mut Regs) {
         if now.saturating_sub(LAST_RESOLVE_MS.load(Ordering::Relaxed)) >= 100 {
             LAST_RESOLVE_MS.store(now, Ordering::Relaxed);
             if need_protag {
-                if let Ok(mut latest) = LATEST_STORY.lock() {
-                    if let Some(ref mut t) = *latest {
-                        resolve_one_target(t, now, &LUCIA_BODY, false, "story-look");
-                    }
-                }
-                if let Ok(mut targets) = PED_TARGETS.lock() {
-                    for (_, t) in targets.iter_mut() {
-                        resolve_one_target(t, now, &LUCIA_BODY, false, "story-look");
-                    }
-                }
+                resolve_option_target_in(&PLAYER_TARGET, now, &LUCIA_BODY, true, "story-look");
+                resolve_option_target_in(&INITIAL_BUILD_TARGET, now, &LUCIA_BODY, true, "story-look");
+                resolve_vec_targets_in(&CLONE_TARGETS, now, &LUCIA_BODY, true, "story-look");
             }
             if need_npc {
-                if let Ok(mut latest) = NPC_LATEST_STORY.lock() {
-                    if let Some(ref mut t) = *latest {
-                        resolve_one_target(t, now, &MANDY_BODY, true, "npc-story-look");
-                    }
-                }
-                if let Ok(mut targets) = NPC_PED_TARGETS.lock() {
-                    for (_, t) in targets.iter_mut() {
-                        resolve_one_target(t, now, &MANDY_BODY, true, "npc-story-look");
-                    }
-                }
+                resolve_option_target_in(&NPC_LATEST_STORY, now, &MANDY_BODY, false, "npc-story-look");
+                resolve_vec_targets_in(&NPC_PED_TARGETS, now, &MANDY_BODY, false, "npc-story-look");
             }
         }
     }
@@ -1483,7 +1820,9 @@ extern "C" fn script_tick() {
                 crate::mandy_hair::tick();
                 crate::mandy_muscle::tick(now);
                 let has_work = HAS_WORK.load(Ordering::Acquire) || HAS_NPC_WORK.load(Ordering::Acquire);
-                let has_story = HAS_STORY.load(Ordering::Acquire) || HAS_NPC_STORY.load(Ordering::Acquire);
+                let has_story = HAS_STORY.load(Ordering::Acquire)
+                    || HAS_NPC_STORY.load(Ordering::Acquire)
+                    || READY.load(Ordering::Acquire);
                 let story_due = if has_work {
                     now.saturating_sub(LAST_STORY_MS.load(Ordering::Relaxed)) >= 80
                 } else if has_story {
@@ -1497,7 +1836,10 @@ extern "C" fn script_tick() {
                     } else {
                         LAST_WATCHDOG_MS.store(now, Ordering::Relaxed);
                     }
-                    if HAS_STORY.load(Ordering::Acquire) || HAS_WORK.load(Ordering::Acquire) {
+                    if READY.load(Ordering::Acquire)
+                        || HAS_STORY.load(Ordering::Acquire)
+                        || HAS_WORK.load(Ordering::Acquire)
+                    {
                         apply_pending_story_outfits(now);
                     }
                     if HAS_NPC_STORY.load(Ordering::Acquire) || HAS_NPC_WORK.load(Ordering::Acquire) {
@@ -1511,58 +1853,436 @@ extern "C" fn script_tick() {
     IN_SCRIPT_TICK.with(|f| f.set(false));
 }
 
-fn target_for_ped(ped: usize) -> Option<StoryTarget> {
-    if let Ok(targets) = PED_TARGETS.lock() {
-        if let Some((_, t)) = targets.iter().find(|(p, _)| *p == ped) {
+fn is_transient_busy(res: Result<(), u8>) -> bool {
+    matches!(res, Err(2 | 3 | 5 | 7))
+}
+
+/// True when `cur_clothes` materially differs from `expected`, ignoring any slots the player
+/// intentionally took off via the native `CLOTHES` / Undress wheel.
+fn clothing_materially_differs(
+    cur_clothes: &[(u32, u32, u32)],
+    expected: &[(u32, u32, u32)],
+    ignore_undress: bool,
+) -> bool {
+    let has_new_piece = cur_clothes
+        .iter()
+        .any(|&(ci, cv, _)| !expected.iter().any(|&(ei, ev, _)| ei == ci && ev == cv));
+    if has_new_piece {
+        return true;
+    }
+    expected.iter().any(|&(ei, ev, slot)| {
+        !(ignore_undress && crate::undress::is_slot_taken(slot))
+            && (BASE.load(Ordering::Relaxed) == 0 || item_def_exists(ei))
+            && !cur_clothes.iter().any(|&(ci, cv, _)| ci == ei && cv == ev)
+    })
+}
+
+fn clone_target_for_ped(ped: usize, now: u64) -> Option<StoryTarget> {
+    if let Ok(mut targets) = CLONE_TARGETS.lock() {
+        if let Some((_, t)) = targets.iter_mut().find(|(p, _)| *p == ped) {
+            if t.clothing.is_none() && t.raw_pieces.is_some() {
+                resolve_clothing_from_raw(t, now, &LUCIA_BODY, true, "story-look");
+            }
             return Some(t.clone());
         }
     }
-    LATEST_STORY.lock().ok().and_then(|l| l.clone())
+    if let Ok(mut pt) = PLAYER_TARGET.lock() {
+        if let Some(ref mut t) = *pt {
+            if t.clothing.is_none() && t.raw_pieces.is_some() {
+                resolve_clothing_from_raw(t, now, &LUCIA_BODY, true, "story-look");
+            }
+            return Some(t.clone());
+        }
+    }
+    if let Ok(custom) = PLAYER_CUSTOM_CLOTHING.lock() {
+        if let Some(ref c) = *custom {
+            if !c.is_empty() {
+                return Some(StoryTarget {
+                    epoch: CUSTOM_EPOCH.load(Ordering::Relaxed),
+                    id: 0,
+                    filed: 0,
+                    look_ptr: 0,
+                    raw_pieces: None,
+                    clothing: Some(c.clone()),
+                    captured_ms: 0,
+                    captured_frame: 0,
+                });
+            }
+        }
+    }
+    if let Ok(mut init) = INITIAL_BUILD_TARGET.lock() {
+        if let Some(ref mut t) = *init {
+            if t.clothing.is_none() && t.raw_pieces.is_some() {
+                resolve_clothing_from_raw(t, now, &LUCIA_BODY, true, "story-look");
+            }
+            return Some(t.clone());
+        }
+    }
+    None
+}
+
+/// Applies `target` to `ped` (updating `status` in-place). Returns `true` if more work remains.
+fn apply_target_to_ped(
+    ped: usize,
+    is_player: bool,
+    target: &StoryTarget,
+    status: &mut ApplyStatus,
+    now: u64,
+    cur_frames: u64,
+) -> bool {
+    let Some(ref clothing) = target.clothing else {
+        // Keep HAS_WORK alive across Map/Pause: time out only after ~600 live gameplay frames (~10s unpaused).
+        return cur_frames.saturating_sub(target.captured_frame) < 600;
+    };
+    if clothing.is_empty() {
+        return false;
+    }
+
+    if status.epoch != target.epoch {
+        *status = ApplyStatus::fresh(target.epoch);
+    }
+
+    let cur = worn(ped);
+    // Wait until Mandy's body is actually worn on this ped before swapping clothes.
+    if !cur.iter().any(|w| w.item == MANDY_BODY_UPPERS) {
+        return !status.done && cur_frames.saturating_sub(target.captured_frame) < 600;
+    }
+
+    // Watchdog: if an async APPLY_OUTFIT(mandy_look) or cutscene reset reverted this ped back to
+    // Mandy's default white crop top + jean shorts + gold necklace (or wiped story pieces within 5s),
+    // re-arm and re-apply the target outfit.
+    if status.done {
+        let target_wants_mandy_default = is_mandy_default_look(clothing);
+        let reverted_to_mandy_default = !target_wants_mandy_default && is_mandy_default_worn(&cur);
+        let missing_recent = target.captured_ms != 0
+            && now.saturating_sub(target.captured_ms) < 5_000
+            && clothing.iter().any(|&(ci, cv, slot)| {
+                !(is_player && crate::undress::is_slot_taken(slot))
+                    && item_def_exists(ci)
+                    && !cur.iter().any(|w| w.item == ci && w.variant == cv)
+            });
+        if (reverted_to_mandy_default || missing_recent) && status.recoveries < 8 {
+            status.done = false;
+            status.attempts = 0;
+            status.busy_retries = 0;
+            status.recoveries += 1;
+            status.last_attempt_ms = 0;
+            log::line(format_args!(
+                "story-look revert detected on ped={ped:#x} (is_player={is_player}, epoch={}, default_mandy={reverted_to_mandy_default}, recent={missing_recent}, rec={}); re-applying",
+                target.epoch, status.recoveries
+            ));
+        } else {
+            return false;
+        }
+    }
+    if status.attempts >= 16 {
+        return false;
+    }
+
+    // Build diff: strip conflicting Mandy default clothes across all wearable clothing slots,
+    // then add the target's clothing pieces (respecting Undress wheel taken-off slots on player).
+    let mut steps = Vec::new();
+    for w in &cur {
+        let is_cloth = is_wearable_clothing_slot(w.slot) || KNOWN_EXTRA_CLOTHING.contains(&w.item);
+        if is_cloth && !clothing.iter().any(|&(ci, _, _)| ci == w.item) {
+            steps.push(Step { item: w.item, variant: w.variant, add: false });
+        }
+    }
+    for &(ci, cv, slot) in clothing {
+        if is_player && crate::undress::is_slot_taken(slot) {
+            continue;
+        }
+        if !cur.iter().any(|w| w.item == ci && w.variant == cv) && item_def_exists(ci) {
+            steps.push(Step { item: ci, variant: cv, add: true });
+        }
+    }
+
+    if steps.is_empty() {
+        status.done = true;
+        status.busy_retries = 0;
+        log::line(format_args!(
+            "story-look active on ped={ped:#x} (is_player={is_player}, epoch={}, {} clothing pieces)",
+            target.epoch,
+            clothing.len()
+        ));
+        return false;
+    }
+
+    let min_gap = if status.busy_retries > 0 { 400 } else { 250 };
+    if now.saturating_sub(status.last_attempt_ms) < min_gap {
+        return true;
+    }
+
+    let rm = steps.iter().filter(|s| !s.add).count();
+    let add = steps.iter().filter(|s| s.add).count();
+    let res = put_pieces_atomic(ped, &steps);
+    if let Err(4) = res {
+        for s in &steps {
+            put_piece(ped, s.item, s.variant, s.add);
+        }
+    }
+    status.last_attempt_ms = now;
+    if is_transient_busy(res) {
+        // Transient ped lock/busy state (e.g. Map/Pause menu open): NEVER burn `status.attempts`.
+        status.busy_retries = status.busy_retries.saturating_add(1);
+        if status.busy_retries == 1 || status.busy_retries % 10 == 0 {
+            log::line(format_args!(
+                "story-look busy ped={ped:#x} (is_player={is_player}, epoch={}, busy_retry={}, rm={rm}, add={add}, atomic={res:?})",
+                target.epoch, status.busy_retries
+            ));
+        }
+    } else {
+        status.attempts += 1;
+        status.busy_retries = 0;
+        log::line(format_args!(
+            "story-look apply ped={ped:#x} (is_player={is_player}, epoch={}, attempt={}, rm={rm}, add={add}, atomic={res:?})",
+            target.epoch, status.attempts
+        ));
+    }
+    true
 }
 
 fn apply_pending_story_outfits(now: u64) {
-    let peds = target_lucia_peds(now);
-    let player = player_ped();
+    let cur_frames = FRAME_TICKS.load(Ordering::Relaxed);
+    let player = player_ped().filter(|&p| on_lucias_model(p));
+    let in_shop = crate::undress::in_shop_or_wardrobe(now);
     let mut more_work = false;
 
-    if peds.is_empty() {
-        // Keep HAS_WORK alive if a story look was recently captured in BUILD_PED before the ped appeared.
-        if let Ok(latest) = LATEST_STORY.lock() {
-            if latest.as_ref().is_some_and(|t| now.saturating_sub(t.captured_ms) < 10_000) {
-                more_work = true;
+    // 1. Track shop/wardrobe sessions on player so we never fight the wardrobe UI and immediately
+    //    snapshot the player's newly customized outfit on exit.
+    if in_shop {
+        WAS_IN_SHOP.store(true, Ordering::Relaxed);
+    } else if WAS_IN_SHOP.swap(false, Ordering::Relaxed) {
+        if let Ok(mut pt) = PLAYER_TARGET.lock() {
+            *pt = None;
+        }
+        if let Ok(mut ps) = PLAYER_STATUS.lock() {
+            *ps = None;
+        }
+        CUSTOM_RECOVERIES.store(0, Ordering::Relaxed);
+        if let Some(pp) = player {
+            let cur = worn(pp);
+            if cur.iter().any(|w| w.item == MANDY_BODY_UPPERS) {
+                let clothes = extract_worn_clothing(&cur);
+                let count = clothes.len();
+                let is_def = is_mandy_default_look(&clothes);
+                if let Ok(mut custom) = PLAYER_CUSTOM_CLOTHING.lock() {
+                    *custom = if clothes.is_empty() || is_def {
+                        None
+                    } else {
+                        CUSTOM_EPOCH.store(GEN_SEQ.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+                        Some(clothes)
+                    };
+                }
+                log::line(format_args!(
+                    "player-custom: shop/wardrobe exit (ped={pp:#x}, clothes={count}, is_default={is_def}); cleared stale story target"
+                ));
             }
         }
-        if !more_work {
-            HAS_WORK.store(false, Ordering::Release);
-        }
-        return;
     }
 
-    for ped in peds {
-        let Some(target) = target_for_ped(ped) else {
-            continue;
+    // 2. Promote pre-player target (captured milliseconds before RVA_PLAYER_PED is populated during
+    //    save load / character spawn) into the isolated PLAYER_TARGET slot.
+    if let Some(pp) = player {
+        let promoted = if let Ok(mut clones) = CLONE_TARGETS.lock() {
+            if let Some(idx) = clones.iter().position(|(p, _)| *p == pp) {
+                Some(clones.remove(idx).1)
+            } else {
+                None
+            }
+        } else {
+            None
         };
-        let Some(ref clothing) = target.clothing else {
-            // Still waiting for every_frame_tick to resolve look_pieces + item_def_slot.
-            if now.saturating_sub(target.captured_ms) < 10_000 {
+        if let Some(mut t) = promoted {
+            if let Ok(mut cs) = CLONE_STATUS.lock() {
+                cs.retain(|(p, _)| *p != pp);
+            }
+            if t.clothing.is_none() && t.raw_pieces.is_some() {
+                resolve_clothing_from_raw(&mut t, now, &LUCIA_BODY, true, "story-look");
+            }
+            let has_custom = PLAYER_CUSTOM_CLOTHING
+                .lock()
+                .ok()
+                .is_some_and(|c| c.as_ref().is_some_and(|v| !v.is_empty() && !is_mandy_default_look(v)));
+            if !(has_custom && t.clothing.as_deref().is_some_and(is_mandy_default_look)) {
+                let epoch = t.epoch;
+                let replaced = if let Ok(mut pt) = PLAYER_TARGET.lock() {
+                    if pt.as_ref().is_none_or(|cur_t| epoch > cur_t.epoch) {
+                        *pt = Some(t);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if replaced {
+                    if let Ok(mut ps) = PLAYER_STATUS.lock() {
+                        *ps = Some((pp, ApplyStatus::fresh(epoch)));
+                    }
+                    log::line(format_args!("player-outfit: promoted ped={pp:#x} target (epoch={epoch}) to player"));
+                }
+            }
+        } else {
+            // Initial save-load BUILD_PED fallback ONLY when player ped is newly spawned and has
+            // neither a PLAYER_TARGET nor a PLAYER_CUSTOM_CLOTHING yet.
+            let need_init_fallback = {
+                let no_target = PLAYER_TARGET.lock().ok().is_some_and(|pt| pt.is_none());
+                let no_custom = PLAYER_CUSTOM_CLOTHING.lock().ok().is_some_and(|c| c.is_none());
+                let new_ped = PLAYER_STATUS.lock().ok().is_some_and(|ps| ps.is_none_or(|(p, _)| p != pp));
+                no_target && no_custom && new_ped
+            };
+            if need_init_fallback {
+                let init_t = INITIAL_BUILD_TARGET.lock().ok().and_then(|mut g| {
+                    let t = g.as_mut()?;
+                    if cur_frames.saturating_sub(t.captured_frame) < 600 {
+                        if t.clothing.is_none() && t.raw_pieces.is_some() {
+                            resolve_clothing_from_raw(t, now, &LUCIA_BODY, true, "story-look");
+                        }
+                        Some(t.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(t) = init_t {
+                    let epoch = t.epoch;
+                    if let Ok(mut pt) = PLAYER_TARGET.lock() {
+                        *pt = Some(t);
+                    }
+                    if let Ok(mut ps) = PLAYER_STATUS.lock() {
+                        *ps = Some((pp, ApplyStatus::fresh(epoch)));
+                    }
+                    log::line(format_args!("player-outfit: seeded new player ped={pp:#x} from BUILD_PED target (epoch={epoch})"));
+                }
+            }
+        }
+    }
+
+    // 3. Live custom-outfit change detector on player (every ~1s while out of shop/wardrobe):
+    //    catches outfits created via apartment wardrobe / mirror / put_piece without SHOP_ROOT.
+    if let Some(pp) = player {
+        if !in_shop && now.saturating_sub(LAST_CUSTOM_SCAN_MS.load(Ordering::Relaxed)) >= 1000 {
+            LAST_CUSTOM_SCAN_MS.store(now, Ordering::Relaxed);
+            let cur = worn(pp);
+            if cur.iter().any(|w| w.item == MANDY_BODY_UPPERS) {
+                let cur_clothes = extract_worn_clothing(&cur);
+                if !cur_clothes.is_empty() && !is_mandy_default_look(&cur_clothes) {
+                    let target_snap = PLAYER_TARGET.lock().ok().and_then(|pt| pt.clone());
+                    let status_snap = PLAYER_STATUS.lock().ok().and_then(|ps| *ps);
+                    if let Some(ref t) = target_snap {
+                        let settled = status_snap.is_some_and(|(sp, st)| sp == pp && st.epoch == t.epoch && st.done)
+                            && now.saturating_sub(t.captured_ms) >= 2000;
+                        if settled {
+                            if let Some(ref expected) = t.clothing {
+                                if clothing_materially_differs(&cur_clothes, expected, true) {
+                                    let count = cur_clothes.len();
+                                    if let Ok(mut pt) = PLAYER_TARGET.lock() {
+                                        *pt = None;
+                                    }
+                                    if let Ok(mut ps) = PLAYER_STATUS.lock() {
+                                        *ps = None;
+                                    }
+                                    CUSTOM_RECOVERIES.store(0, Ordering::Relaxed);
+                                    if let Ok(mut custom) = PLAYER_CUSTOM_CLOTHING.lock() {
+                                        *custom = Some(cur_clothes);
+                                    }
+                                    CUSTOM_EPOCH.store(GEN_SEQ.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+                                    log::line(format_args!(
+                                        "player-custom: detected live outfit change ({count} pieces); cleared stale story target (epoch={})",
+                                        t.epoch
+                                    ));
+                                }
+                            }
+                        }
+                    } else {
+                        let prev = PLAYER_CUSTOM_CLOTHING.lock().ok().and_then(|c| c.clone());
+                        let should_update = match prev {
+                            None => true,
+                            Some(ref prev_clothes) => clothing_materially_differs(&cur_clothes, prev_clothes, true),
+                        };
+                        if should_update {
+                            let count = cur_clothes.len();
+                            CUSTOM_RECOVERIES.store(0, Ordering::Relaxed);
+                            if let Ok(mut custom) = PLAYER_CUSTOM_CLOTHING.lock() {
+                                *custom = Some(cur_clothes);
+                            }
+                            CUSTOM_EPOCH.store(GEN_SEQ.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+                            diag_player(format_args!("player-custom: snapshotted {count} live wearable pieces"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Apply / watchdog for the isolated player ped (skipped while inside a shop/wardrobe).
+    if let Some(pp) = player {
+        if !in_shop {
+            // Lock-free resolution inside script_tick so Map/Pause never stalls resolution.
+            let target = PLAYER_TARGET.lock().ok().and_then(|mut pt| {
+                let t = pt.as_mut()?;
+                if t.clothing.is_none() && t.raw_pieces.is_some() {
+                    resolve_clothing_from_raw(t, now, &LUCIA_BODY, true, "story-look");
+                }
+                Some(t.clone())
+            });
+            if let Some(target) = target {
+                let mut status = {
+                    let ps = PLAYER_STATUS.lock().ok().and_then(|g| *g);
+                    match ps {
+                        Some((sp, st)) if sp == pp => st,
+                        _ => ApplyStatus::fresh(target.epoch),
+                    }
+                };
+                if apply_target_to_ped(pp, true, &target, &mut status, now, cur_frames) {
+                    more_work = true;
+                }
+                if let Ok(mut ps) = PLAYER_STATUS.lock() {
+                    *ps = Some((pp, status));
+                }
+            } else {
+                // No active story target: if the game silently reverted Mandy back to her default
+                // crop-top + shorts + necklace while the player has a saved custom outfit, restore it!
+                let custom = PLAYER_CUSTOM_CLOTHING.lock().ok().and_then(|c| c.clone());
+                if let Some(custom) = custom.filter(|c| !c.is_empty() && !is_mandy_default_look(c)) {
+                    let cur = worn(pp);
+                    if cur.iter().any(|w| w.item == MANDY_BODY_UPPERS) && is_mandy_default_worn(&cur) {
+                        let rec = CUSTOM_RECOVERIES.fetch_add(1, Ordering::Relaxed);
+                        if rec < 8 {
+                            arm_player_target_from_custom(custom, "watchdog-default-mandy-revert");
+                            more_work = true;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // Player ped not yet spawned on LUCIA_MODEL: keep HAS_WORK alive briefly after initial BUILD_PED.
+        if let Ok(init) = INITIAL_BUILD_TARGET.lock() {
+            if init.as_ref().is_some_and(|t| cur_frames.saturating_sub(t.captured_frame) < 600) {
                 more_work = true;
             }
-            continue;
-        };
-        if clothing.is_empty() {
+        }
+    }
+
+    // 5. Apply / watchdog for non-player clone LUCIA_MODEL peds (completely isolated from player).
+    let peds = target_lucia_peds(now);
+    for ped in peds {
+        if Some(ped) == player {
             continue;
         }
-
-        // Check per-ped status for this target generation.
+        let Some(target) = clone_target_for_ped(ped, now) else {
+            continue;
+        };
         let mut status = {
-            let mut st = PED_STATUS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut st = CLONE_STATUS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((_, s)) = st.iter_mut().find(|(p, _)| *p == ped) {
                 if s.epoch != target.epoch {
-                    *s = ApplyStatus { epoch: target.epoch, done: false, attempts: 0, recoveries: 0, last_attempt_ms: 0 };
+                    *s = ApplyStatus::fresh(target.epoch);
                 }
                 *s
             } else {
-                let fresh = ApplyStatus { epoch: target.epoch, done: false, attempts: 0, recoveries: 0, last_attempt_ms: 0 };
+                let fresh = ApplyStatus::fresh(target.epoch);
                 if st.len() >= 16 {
                     st.remove(0);
                 }
@@ -1570,107 +2290,14 @@ fn apply_pending_story_outfits(now: u64) {
                 fresh
             }
         };
-
-        let cur = worn(ped);
-        // Wait until Mandy's body is actually worn on this ped before swapping clothes.
-        if !cur.iter().any(|w| w.item == MANDY_BODY_UPPERS) {
-            if !status.done && now.saturating_sub(target.captured_ms) < 10_000 {
-                more_work = true;
-            }
-            continue;
+        if apply_target_to_ped(ped, false, &target, &mut status, now, cur_frames) {
+            more_work = true;
         }
-
-        // Watchdog: if an async APPLY_OUTFIT(mandy_look) or cutscene reset reverted this ped back to
-        // Mandy's default white tank + gold necklace (or wiped story pieces within 5s of capture),
-        // re-arm and re-apply the captured story outfit!
-        if status.done {
-            let target_wants_mandy_tank = clothing.iter().any(|&(ci, _, _)| ci == MANDY_DEFAULT_TANK);
-            let reverted_to_mandy_default = !target_wants_mandy_tank
-                && cur.iter().any(|w| w.item == MANDY_DEFAULT_TANK)
-                && cur.iter().any(|w| w.item == MANDY_DEFAULT_NECKLACE);
-            let missing_recent = now.saturating_sub(target.captured_ms) < 5_000
-                && clothing.iter().any(|&(ci, cv, slot)| {
-                    !(player == Some(ped) && crate::undress::is_slot_taken(slot))
-                        && item_def_exists(ci)
-                        && !cur.iter().any(|w| w.item == ci && w.variant == cv)
-                });
-            if (reverted_to_mandy_default || missing_recent) && status.recoveries < 8 {
-                let mut st = PED_STATUS.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some((_, s)) = st.iter_mut().find(|(p, _)| *p == ped) {
-                    s.done = false;
-                    s.attempts = 0;
-                    s.recoveries += 1;
-                    s.last_attempt_ms = 0;
-                    status = *s;
-                }
-                log::line(format_args!(
-                    "story-look revert detected on ped={ped:#x} (epoch={}, default_tank={reverted_to_mandy_default}, recent={missing_recent}, rec={}); re-applying",
-                    target.epoch, status.recoveries
-                ));
-            } else {
-                continue;
-            }
-        }
-        if status.attempts >= 16 {
-            continue;
-        }
-
-        // Build diff: strip conflicting Mandy default clothes, add Lucia's story/mission clothes.
-        let mut steps = Vec::new();
-        for w in &cur {
-            if CLOTHING_SLOTS.contains(&w.slot) && !clothing.iter().any(|&(ci, _, _)| ci == w.item) {
-                steps.push(Step { item: w.item, variant: w.variant, add: false });
-            }
-        }
-        for &(ci, cv, slot) in clothing {
-            if player == Some(ped) && crate::undress::is_slot_taken(slot) {
-                continue;
-            }
-            if !cur.iter().any(|w| w.item == ci && w.variant == cv) && item_def_exists(ci) {
-                steps.push(Step { item: ci, variant: cv, add: true });
-            }
-        }
-
-        if steps.is_empty() {
-            let mut st = PED_STATUS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut st) = CLONE_STATUS.lock() {
             if let Some((_, s)) = st.iter_mut().find(|(p, _)| *p == ped) {
-                s.done = true;
-            }
-            log::line(format_args!(
-                "story-look active on ped={ped:#x} (is_player={}, epoch={}, {} clothing pieces)",
-                player == Some(ped),
-                target.epoch,
-                clothing.len()
-            ));
-            continue;
-        }
-
-        more_work = true;
-        if now.saturating_sub(status.last_attempt_ms) < 250 {
-            continue;
-        }
-
-        let rm = steps.iter().filter(|s| !s.add).count();
-        let add = steps.iter().filter(|s| s.add).count();
-        let res = put_pieces_atomic(ped, &steps);
-        if let Err(4) = res {
-            for s in &steps {
-                put_piece(ped, s.item, s.variant, s.add);
+                *s = status;
             }
         }
-        {
-            let mut st = PED_STATUS.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((_, s)) = st.iter_mut().find(|(p, _)| *p == ped) {
-                s.attempts += 1;
-                s.last_attempt_ms = now;
-            }
-        }
-        log::line(format_args!(
-            "story-look apply ped={ped:#x} (is_player={}, epoch={}, attempt={}, rm={rm}, add={add}, atomic={res:?})",
-            player == Some(ped),
-            target.epoch,
-            status.attempts + 1
-        ));
     }
 
     if !more_work {
@@ -1678,25 +2305,35 @@ fn apply_pending_story_outfits(now: u64) {
     }
 }
 
-fn npc_target_for_ped(ped: usize) -> Option<StoryTarget> {
-    if let Ok(targets) = NPC_PED_TARGETS.lock() {
-        if let Some((_, t)) = targets.iter().find(|(p, _)| *p == ped) {
+fn npc_target_for_ped(ped: usize, now: u64) -> Option<StoryTarget> {
+    if let Ok(mut targets) = NPC_PED_TARGETS.lock() {
+        if let Some((_, t)) = targets.iter_mut().find(|(p, _)| *p == ped) {
+            if t.clothing.is_none() && t.raw_pieces.is_some() {
+                resolve_clothing_from_raw(t, now, &MANDY_BODY, false, "npc-story-look");
+            }
             return Some(t.clone());
         }
     }
-    NPC_LATEST_STORY.lock().ok().and_then(|l| l.clone())
+    NPC_LATEST_STORY.lock().ok().and_then(|mut l| {
+        let t = l.as_mut()?;
+        if t.clothing.is_none() && t.raw_pieces.is_some() {
+            resolve_clothing_from_raw(t, now, &MANDY_BODY, false, "npc-story-look");
+        }
+        Some(t.clone())
+    })
 }
 
 /// Reverse NPC Outfit Preserver applier: waits until NPC Lucia's body (`LUCIA_BODY_UPPERS` /
 /// `LUCIA_BODY_LOWERS`) is worn on the `MANDY_KEY` ped, strips Lucia's default clothes, and
 /// atomically applies Mandy's captured mission/scene clothing pieces (e.g. Pipeworks outfit).
 fn apply_pending_npc_story_outfits(now: u64) {
+    let cur_frames = FRAME_TICKS.load(Ordering::Relaxed);
     let peds = target_mandy_peds(now);
     let mut more_work = false;
 
     if peds.is_empty() {
         if let Ok(latest) = NPC_LATEST_STORY.lock() {
-            if latest.as_ref().is_some_and(|t| now.saturating_sub(t.captured_ms) < 10_000) {
+            if latest.as_ref().is_some_and(|t| cur_frames.saturating_sub(t.captured_frame) < 600) {
                 more_work = true;
             }
         }
@@ -1707,11 +2344,11 @@ fn apply_pending_npc_story_outfits(now: u64) {
     }
 
     for ped in peds {
-        let Some(target) = npc_target_for_ped(ped) else {
+        let Some(target) = npc_target_for_ped(ped, now) else {
             continue;
         };
         let Some(ref clothing) = target.clothing else {
-            if now.saturating_sub(target.captured_ms) < 10_000 {
+            if cur_frames.saturating_sub(target.captured_frame) < 600 {
                 more_work = true;
             }
             continue;
@@ -1724,11 +2361,11 @@ fn apply_pending_npc_story_outfits(now: u64) {
             let mut st = NPC_PED_STATUS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((_, s)) = st.iter_mut().find(|(p, _)| *p == ped) {
                 if s.epoch != target.epoch {
-                    *s = ApplyStatus { epoch: target.epoch, done: false, attempts: 0, recoveries: 0, last_attempt_ms: 0 };
+                    *s = ApplyStatus::fresh(target.epoch);
                 }
                 *s
             } else {
-                let fresh = ApplyStatus { epoch: target.epoch, done: false, attempts: 0, recoveries: 0, last_attempt_ms: 0 };
+                let fresh = ApplyStatus::fresh(target.epoch);
                 if st.len() >= 16 {
                     st.remove(0);
                 }
@@ -1741,7 +2378,7 @@ fn apply_pending_npc_story_outfits(now: u64) {
         // Wait until Lucia's body is actually worn on this NPC ped before swapping clothes.
         let has_lucia_shell = cur.iter().any(|w| w.item == LUCIA_BODY_UPPERS || w.item == LUCIA_BODY_LOWERS);
         if !has_lucia_shell {
-            if !status.done && now.saturating_sub(target.captured_ms) < 10_000 {
+            if !status.done && cur_frames.saturating_sub(target.captured_frame) < 600 {
                 more_work = true;
             }
             continue;
@@ -1758,6 +2395,7 @@ fn apply_pending_npc_story_outfits(now: u64) {
                 if let Some((_, s)) = st.iter_mut().find(|(p, _)| *p == ped) {
                     s.done = false;
                     s.attempts = 0;
+                    s.busy_retries = 0;
                     s.recoveries += 1;
                     s.last_attempt_ms = 0;
                     status = *s;
@@ -1776,7 +2414,9 @@ fn apply_pending_npc_story_outfits(now: u64) {
 
         let mut steps = Vec::new();
         for w in &cur {
-            if is_npc_clothing_slot(w.slot) && !clothing.iter().any(|&(ci, _, _)| ci == w.item) {
+            if (is_wearable_clothing_slot(w.slot) || KNOWN_EXTRA_CLOTHING.contains(&w.item))
+                && !clothing.iter().any(|&(ci, _, _)| ci == w.item)
+            {
                 steps.push(Step { item: w.item, variant: w.variant, add: false });
             }
         }
@@ -1797,6 +2437,7 @@ fn apply_pending_npc_story_outfits(now: u64) {
             let mut st = NPC_PED_STATUS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((_, s)) = st.iter_mut().find(|(p, _)| *p == ped) {
                 s.done = true;
+                s.busy_retries = 0;
             }
             log::line(format_args!(
                 "npc-story-look active on ped={ped:#x} (epoch={}, {} clothing pieces)",
@@ -1807,7 +2448,8 @@ fn apply_pending_npc_story_outfits(now: u64) {
         }
 
         more_work = true;
-        if now.saturating_sub(status.last_attempt_ms) < 250 {
+        let min_gap = if status.busy_retries > 0 { 400 } else { 250 };
+        if now.saturating_sub(status.last_attempt_ms) < min_gap {
             continue;
         }
 
@@ -1819,18 +2461,35 @@ fn apply_pending_npc_story_outfits(now: u64) {
                 put_piece(ped, s.item, s.variant, s.add);
             }
         }
+        let mut busy_count = 0u32;
+        let mut next_attempt = status.attempts;
         {
             let mut st = NPC_PED_STATUS.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((_, s)) = st.iter_mut().find(|(p, _)| *p == ped) {
-                s.attempts += 1;
                 s.last_attempt_ms = now;
+                if is_transient_busy(res) {
+                    s.busy_retries = s.busy_retries.saturating_add(1);
+                    busy_count = s.busy_retries;
+                } else {
+                    s.attempts += 1;
+                    s.busy_retries = 0;
+                    next_attempt = s.attempts;
+                }
             }
         }
-        log::line(format_args!(
-            "npc-story-look apply ped={ped:#x} (epoch={}, attempt={}, rm={rm}, add={add}, atomic={res:?})",
-            target.epoch,
-            status.attempts + 1
-        ));
+        if is_transient_busy(res) {
+            if busy_count == 1 || busy_count % 10 == 0 {
+                log::line(format_args!(
+                    "npc-story-look busy ped={ped:#x} (epoch={}, busy_retry={busy_count}, rm={rm}, add={add}, atomic={res:?})",
+                    target.epoch
+                ));
+            }
+        } else {
+            log::line(format_args!(
+                "npc-story-look apply ped={ped:#x} (epoch={}, attempt={next_attempt}, rm={rm}, add={add}, atomic={res:?})",
+                target.epoch
+            ));
+        }
     }
 
     if !more_work {
@@ -1901,23 +2560,86 @@ mod tests {
     fn body_exclusions_and_clothing_allowlist() {
         // Protagonist swap must never copy Lucia body pieces even if a slot collides.
         for &item in &LUCIA_BODY {
-            assert!(!is_clothing_piece_for(item, 0x3f50_f104, &LUCIA_BODY, false));
+            assert!(!is_clothing_piece_for(item, 0x3f50_f104, &LUCIA_BODY));
         }
         // Reverse NPC swap must never copy Mandy body/head/hair/shape/nude pieces onto NPC Lucia.
         for &item in &MANDY_BODY {
-            assert!(!is_clothing_piece_for(item, 0x3f50_f104, &MANDY_BODY, true));
+            assert!(!is_clothing_piece_for(item, 0x3f50_f104, &MANDY_BODY));
         }
         // Wearable clothing slots (e.g. Tanktops, Shorts, Dresses, Shoes) are preserved.
-        assert!(is_clothing_piece_for(MANDY_DEFAULT_TANK, 0x3f50_f104, &MANDY_BODY, true));
-        assert!(is_clothing_piece_for(0x1234_5678, 0xe067_789f, &MANDY_BODY, true)); // dress
-        assert!(is_clothing_piece_for(0x1234_5678, 0xd7c6_badd, &MANDY_BODY, true)); // shoes
-        // Pipeworks NPC extra slots (X-pasties, bikinis, earrings) are preserved on reverse swap.
-        assert!(is_clothing_piece_for(0x1234_5678, 0xb448_9362, &MANDY_BODY, true)); // tapes (X-pasties)
-        assert!(is_clothing_piece_for(0x1234_5678, 0xb6db_b95b, &MANDY_BODY, true)); // bikinis
-        assert!(is_clothing_piece_for(0x1234_5678, 0x8ac8_0303, &MANDY_BODY, true)); // earrings
+        assert!(is_clothing_piece_for(MANDY_DEFAULT_TANK, 0x3f50_f104, &MANDY_BODY));
+        assert!(is_clothing_piece_for(0x1234_5678, 0xe067_789f, &LUCIA_BODY)); // dress
+        assert!(is_clothing_piece_for(0x1234_5678, 0xd7c6_badd, &LUCIA_BODY)); // shoes
+        // Unified extra clothing slots (bikinis, swimwear, stockings, leggings, earrings, glasses, pasties)
+        // are now preserved for BOTH protagonist AND NPC outfits!
+        for &slot in &[0xb448_9362, 0xb6db_b95b, 0x8ac8_0303, 0xb712_aa9f, 0xf408_b0aa, 0x05cb_9f45] {
+            assert!(is_clothing_piece_for(0x1234_5678, slot, &LUCIA_BODY));
+            assert!(is_clothing_piece_for(0x1234_5678, slot, &MANDY_BODY));
+        }
+        // Known static-slot-0 work boots are still accepted.
+        assert!(is_clothing_piece_for(0x80af_50fc, 0, &LUCIA_BODY));
         assert!(!is_npc_chest_covering_slot(0xb448_9362)); // X-pasties need LUCIA_NIPPLES underneath
         assert!(is_npc_chest_covering_slot(0x3f50_f104)); // Tanktops cover chest
-        // Non-clothing slots (e.g. arbitrary head/skin slot hash) are rejected.
-        assert!(!is_clothing_piece_for(0x1234_5678, 0xdead_beef, &MANDY_BODY, true));
+        // Non-clothing slots (e.g. legacy fullbody cutscene mesh 0x8821_ab7c or head/skin/bodyshape) are rejected.
+        assert!(!is_clothing_piece_for(0x1234_5678, 0x8821_ab7c, &LUCIA_BODY));
+        assert!(!is_clothing_piece_for(0x1234_5678, 0x1e04_7664, &LUCIA_BODY));
+        assert!(!is_clothing_piece_for(0x1234_5678, 0xdead_beef, &MANDY_BODY));
+    }
+
+    #[test]
+    fn lucia_core_body_ignores_shared_nude_and_invis_bra() {
+        // Pure Mandy custom outfit that also carries shared genitals / nipples / invis bra must NOT trigger swap.
+        let mandy_custom = vec![
+            (MANDY_HEAD, BASE_VARIANT),
+            (MANDY_BODY_UPPERS, BASE_VARIANT),
+            (MANDY_BODY_LOWERS, BASE_VARIANT),
+            (0x5ba5_864b, BASE_VARIANT), // genitals
+            (0xc4a5_0ff5, BASE_VARIANT), // nipples
+            (0x4940_0ca6, BASE_VARIANT), // invis bra
+        ];
+        assert!(has_mandy_body(&mandy_custom));
+        assert!(has_lucia_body(&mandy_custom));
+        assert!(!has_lucia_core_body(&mandy_custom));
+
+        // Hybrid look carrying actual Lucia torso/legs MUST still trigger swap.
+        let mut hybrid = mandy_custom.clone();
+        hybrid.push((LUCIA_BODY_UPPERS, BASE_VARIANT));
+        assert!(has_lucia_core_body(&hybrid));
+    }
+
+    #[test]
+    fn mandy_default_look_detection_requires_all_three() {
+        let def = vec![
+            (MANDY_DEFAULT_TANK, BASE_VARIANT, 0x3f50_f104),
+            (MANDY_DEFAULT_SHORTS, BASE_VARIANT, 0x9173_11a8),
+            (MANDY_DEFAULT_NECKLACE, BASE_VARIANT, 0x284f_1925),
+        ];
+        assert!(is_mandy_default_look(&def));
+
+        // Custom outfit keeping Mandy's tank top + custom skirt is NOT treated as default.
+        let custom_with_tank = vec![
+            (MANDY_DEFAULT_TANK, BASE_VARIANT, 0x3f50_f104),
+            (0x1111_2222, BASE_VARIANT, 0xa0e3_ab7f),
+            (MANDY_DEFAULT_NECKLACE, BASE_VARIANT, 0x284f_1925),
+        ];
+        assert!(!is_mandy_default_look(&custom_with_tank));
+    }
+
+    #[test]
+    fn transient_busy_classification_and_material_diff() {
+        assert!(is_transient_busy(Err(2)));
+        assert!(is_transient_busy(Err(3)));
+        assert!(is_transient_busy(Err(5)));
+        assert!(is_transient_busy(Err(7)));
+        assert!(!is_transient_busy(Ok(())));
+        assert!(!is_transient_busy(Err(1)));
+        assert!(!is_transient_busy(Err(4)));
+        assert!(!is_transient_busy(Err(6)));
+
+        let a = vec![(0x1111_1111, BASE_VARIANT, 0xb82d_0dba), (0x2222_2222, BASE_VARIANT, 0x1d4c_528a)];
+        let b = vec![(0x2222_2222, BASE_VARIANT, 0x1d4c_528a), (0x1111_1111, BASE_VARIANT, 0xb82d_0dba)];
+        let c = vec![(0x3333_3333, BASE_VARIANT, 0xe067_789f)];
+        assert!(!clothing_materially_differs(&a, &b, false));
+        assert!(clothing_materially_differs(&c, &a, false));
     }
 }
