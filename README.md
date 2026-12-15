@@ -11,6 +11,9 @@
 >
 > **Recommended setup:** Always install Mandy Overhaul into a **dedicated, standalone VODKA (or LARP) folder** pointed at its own isolated hard-linked game mirror (`game-mandy-overhaul\`). Never mix it into an existing modded install or patch your stock `GTA 6\` folder in place.
 
+> [!IMPORTANT]
+> **No Support for Third-Party Mods or Other Frameworks:** We do **not** provide support or compatibility for other mods or other people's frameworks/loaders. Do **not** ask or open issues requesting support for external mods or frameworks — it will not happen.
+
 ---
 
 ## What This Overhaul Does
