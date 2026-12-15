@@ -433,6 +433,100 @@ fn try_hardlink(dst: &Path, src: &Path) -> Result<(), u32> {
     fs::hard_link(src, dst).map_err(|e| e.raw_os_error().unwrap_or(0) as u32)
 }
 
+/// Safely inspects a PE32+ DLL's export table on disk (without loading it) to verify
+/// whether it is our `bbc-loader` `xinput1_4.dll` (exporting `bbc_loader_active`).
+fn is_bbc_xinput_loader(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() < 0x200 || meta.len() > 8 * 1024 * 1024 {
+        return false;
+    }
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let read_u16 = |off: usize| -> Option<u16> {
+        bytes.get(off..off + 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        bytes
+            .get(off..off + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    if read_u16(0) != Some(0x5A4D) {
+        return false;
+    }
+    let Some(pe_off) = read_u32(0x3C).map(|v| v as usize) else {
+        return false;
+    };
+    if read_u32(pe_off) != Some(0x0000_4550) {
+        return false;
+    }
+    let Some(num_sections) = read_u16(pe_off + 6).map(|v| v as usize) else {
+        return false;
+    };
+    let Some(opt_size) = read_u16(pe_off + 20).map(|v| v as usize) else {
+        return false;
+    };
+    if read_u16(pe_off + 24) != Some(0x020B) {
+        return false;
+    }
+    let Some(exp_rva) = read_u32(pe_off + 24 + 112) else {
+        return false;
+    };
+    if exp_rva == 0 {
+        return false;
+    }
+    let sec_table = pe_off + 24 + opt_size;
+    let rva_to_off = |rva: u32| -> Option<usize> {
+        for i in 0..num_sections {
+            let s = sec_table + i * 40;
+            let vsize = read_u32(s + 8)?;
+            let vrva = read_u32(s + 12)?;
+            let rsize = read_u32(s + 16)?;
+            let rptr = read_u32(s + 20)?;
+            let span = vsize.max(rsize);
+            if rva >= vrva && rva < vrva.saturating_add(span) {
+                let delta = rva - vrva;
+                if delta < rsize {
+                    return Some((rptr as usize).checked_add(delta as usize)?);
+                }
+            }
+        }
+        None
+    };
+    let Some(exp_off) = rva_to_off(exp_rva) else {
+        return false;
+    };
+    let Some(num_names) = read_u32(exp_off + 24) else {
+        return false;
+    };
+    let Some(names_rva) = read_u32(exp_off + 32) else {
+        return false;
+    };
+    let Some(names_off) = rva_to_off(names_rva) else {
+        return false;
+    };
+    let target = b"bbc_loader_active\0";
+    for i in 0..num_names.min(4096) as usize {
+        let Some(nrva) = read_u32(names_off + i * 4) else {
+            break;
+        };
+        let Some(noff) = rva_to_off(nrva) else {
+            continue;
+        };
+        if bytes.get(noff..noff + target.len()) == Some(target.as_slice()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_disabled_xinput_loader(loader_dir: &Path) -> bool {
+    loader_dir.join("xinput1_4.dll.disabled").is_file()
+        || loader_dir.join("xinput1_4.dll.off").is_file()
+}
+
 fn list_conflicting_dlls(mods_dir: &Path) -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(rd) = fs::read_dir(mods_dir) {
@@ -642,7 +736,8 @@ fn build_status(state: &AppState) -> Status {
 
     let (kind, exe_path, loader_dir, mods_dir) = launcher_layout(&launcher_path);
     let dll_installed = kind != "none" && mods_dir.join("mandy_overhaul.dll").is_file();
-    let loader_installed = kind != "none" && loader_dir.join("xinput1_4.dll").is_file();
+    let loader_path = loader_dir.join("xinput1_4.dll");
+    let loader_installed = kind != "none" && loader_path.is_file() && is_bbc_xinput_loader(&loader_path);
     let conflicting_dlls = if kind != "none" {
         list_conflicting_dlls(&mods_dir)
     } else {
@@ -1260,10 +1355,24 @@ fn run_install_pipeline(
         .map_err(|e| format!("copy mandy_overhaul.dll: {e}"))?;
     if loader_src.is_file() {
         let loader_dst = loader_dir.join("xinput1_4.dll");
-        if !loader_dst.is_file() {
-            fs::copy(&loader_src, &loader_dst)
-                .map_err(|e| format!("copy xinput1_4.dll: {e}"))?;
+        // Clear any disabled proxy rename left by VODKA's Mods tab so the active loader is used.
+        for disabled_name in ["xinput1_4.dll.disabled", "xinput1_4.dll.off"] {
+            let p = loader_dir.join(disabled_name);
+            if p.is_file() {
+                let _ = fs::remove_file(&p);
+            }
         }
+        // Back up a foreign proxy (e.g. VISE/ViceHook) once before installing our verified loader.
+        if loader_dst.is_file() && !is_bbc_xinput_loader(&loader_dst) {
+            let bak = loader_dir.join("xinput1_4.dll.pre-mandy.bak");
+            if !bak.exists() {
+                let _ = fs::copy(&loader_dst, &bak);
+            }
+        }
+        // Always refresh xinput1_4.dll to the verified release build so stale/foreign proxies
+        // never silently skip mandy_overhaul.dll (and its RPF9 signature bypass).
+        fs::copy(&loader_src, &loader_dst)
+            .map_err(|e| format!("copy xinput1_4.dll: {e}"))?;
     }
 
     if kind == "vodka" {
@@ -1774,12 +1883,23 @@ async fn verify_install(app: AppHandle, state: State<'_, Arc<AppState>>) -> Resu
 
         let (kind, _, loader_dir, mods_dir) = launcher_layout(&launcher);
         let has_dll = kind != "none" && mods_dir.join("mandy_overhaul.dll").is_file();
-        let has_loader = kind != "none" && loader_dir.join("xinput1_4.dll").is_file();
+        let loader_path = loader_dir.join("xinput1_4.dll");
+        let loader_exists = kind != "none" && loader_path.is_file();
+        let has_loader = loader_exists && is_bbc_xinput_loader(&loader_path);
+        let loader_disabled = kind != "none" && has_disabled_xinput_loader(&loader_dir);
         if !has_dll || !has_loader {
             ok = false;
         }
         lines.push(format!("[{}] mods\\mandy_overhaul.dll", if has_dll { "PASS" } else { "FAIL" }));
-        lines.push(format!("[{}] xinput1_4.dll loader", if has_loader { "PASS" } else { "FAIL" }));
+        if has_loader {
+            lines.push("[PASS] xinput1_4.dll loader (verified)".into());
+        } else if loader_exists {
+            lines.push("[FAIL] xinput1_4.dll loader (foreign proxy detected — click Update / Repair!)".into());
+        } else if loader_disabled {
+            lines.push("[FAIL] xinput1_4.dll loader (disabled in VODKA Mods tab — click Update / Repair!)".into());
+        } else {
+            lines.push("[FAIL] xinput1_4.dll loader (missing)".into());
+        }
         if kind == "vodka" {
             let cfg_ok = vodka_config_points_to_mirror(&launcher, &mirror);
             let portable_ok = launcher.join("vodka-portable.txt").is_file()
@@ -2079,5 +2199,20 @@ mod tests {
             assert_eq!(detect_story000_mode(Some(stock), mirror), "voice");
             assert_eq!(detect_story000_mode(Some(stock), stock), "stock");
         }
+    }
+
+    #[test]
+    fn xinput_loader_export_check() {
+        let dir = std::env::temp_dir().join(format!("mandy-launcher-pe-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fake = dir.join("xinput1_4.dll");
+        fs::write(&fake, vec![0u8; 1024]).unwrap();
+        assert!(!is_bbc_xinput_loader(&fake));
+        let real = Path::new(r"C:\Games\gta 6\test-builds\vodka-mandy-overhaul\xinput1_4.dll");
+        if real.is_file() {
+            assert!(is_bbc_xinput_loader(real));
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

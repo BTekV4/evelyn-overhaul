@@ -13,6 +13,7 @@ mod mandy_muscle;
 mod mandy_swap;
 mod mem;
 mod rpf_sig;
+mod self_bootstrap;
 mod text_labels;
 mod undress;
 
