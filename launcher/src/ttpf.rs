@@ -1,6 +1,6 @@
 //! Native Rust reader, verifier, and streaming applier for MTP1 `.ttpfpatch` RDS5 texture deltas.
 //!
-//! Never modifies any stock GTA 6 `.ttpf` archive; verifies stock SHA-256 before patching,
+//! Never modifies any stock game `.ttpf` archive; verifies stock SHA-256 before patching,
 //! writes to a `.mtp1.tmp` sibling, verifies the rebuilt output SHA-256 bit-for-bit, and then
 //! atomically replaces the target mirror file.
 

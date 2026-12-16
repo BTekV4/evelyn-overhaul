@@ -1,4 +1,4 @@
-﻿//! Native dynamic workout muscle + bodyweight scaling for Mandy (game build 1.0.2.1).
+//! Native dynamic workout muscle + bodyweight scaling for Mandy (game build 1.0.2.1).
 //!
 //! Architecture (verified via Ghidra decompilation of `game_scarlett_master.exe` + `anim.rpf` +
 //! `packs.rpf` + `expr_psin.bin` + live runtime telemetry):
@@ -68,7 +68,7 @@ struct FlexTex31266 {
     d677df1b8: u64, // +0x20: shared micro-detail/pore normal (slot 0x94)
 }
 
-/// Native GTA 6 female athletic/toned (`0xad22b2c5`), Lucia Max Muscle abs (`0xb81fa1e0`),
+/// native in-game female athletic/toned (`0xad22b2c5`), Lucia Max Muscle abs (`0xb81fa1e0`),
 /// and Heavy/Overweight (`0x452795e0`) `0x31266ed5` sets, verified from `packs.rpf@63b7010.bin`
 /// (`0x492eee75`, `0x07d27af3`) and decoded BC5 normal maps in `ttdb_peds_0_3..3_3.ttpf`.
 /// Preserves Mandy's diffuse/areolas 100%.

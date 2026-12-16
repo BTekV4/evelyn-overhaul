@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   Extracts compact, self-verifying RDS5 .ttpfpatch delta files (format MTP1)
-  from stock GTA 6 .ttpf stores vs patched Mandy Overhaul .ttpf stores.
+  from stock game .ttpf stores vs patched Mandy Overhaul .ttpf stores.
   Zero stock texture chunks are copied into the patch files.
 #>
 [CmdletBinding()]

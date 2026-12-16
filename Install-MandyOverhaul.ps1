@@ -1,18 +1,18 @@
 <#
 .SYNOPSIS
-  Automated installer & verifier for the GTA 6 Mandy Total Conversion Overhaul (WIP).
+  Automated installer & verifier for the the Xbox title Mandy Total Conversion Overhaul (WIP).
 
 .DESCRIPTION
-  Safely builds an isolated hard-linked game mirror (NEVER modifying your stock GTA 6 folder),
+  Safely builds an isolated hard-linked game mirror (NEVER modifying your stock game folder),
   applies all 6 self-verifying RDS5 .ttpfpatch texture deltas, optionally packs RPF text/UI/voice
   overlays via vicerpf, and deploys the universal VODKA + LARP mandy_overhaul.dll.
 
 .PARAMETER StockGameDir
-  Path to your unmodified GTA 6 (Xbox Series X/S build 1.0.2.1) folder containing game_scarlett_master.exe.
+  Path to your unmodified the Xbox title (Xbox Series X/S build 1.0.2.1) folder containing game_scarlett_master.exe.
   This directory is treated as strictly READ-ONLY.
 
 .PARAMETER MirrorGameDir
-  Path to the isolated patched game folder to create/update (e.g. C:\Games\gta 6\game-mandy-overhaul).
+  Path to the isolated patched game folder to create/update (e.g. C:\Games\XboxTitle\game-mandy-overhaul).
   Must NOT be the same folder as StockGameDir.
 
 .PARAMETER LauncherDir
@@ -46,15 +46,15 @@
 
 .EXAMPLE
   # Lite install (textures + text/UI + DLL) on VODKA:
-  .\Install-MandyOverhaul.ps1 -StockGameDir "D:\Games\GTA6" -MirrorGameDir "D:\Games\GTA6-Mandy" -LauncherDir "D:\Games\VODKA-Mandy" -ViceRpfExe "D:\Tools\vicerpf.exe"
+  .\Install-MandyOverhaul.ps1 -StockGameDir "D:\Games\XboxTitle" -MirrorGameDir "D:\Games\XboxTitle-Mandy" -LauncherDir "D:\Games\VODKA-Mandy" -ViceRpfExe "D:\Tools\vicerpf.exe"
 
 .EXAMPLE
   # Full install including the separately downloaded 3.3 GB AI Voice Pack:
-  .\Install-MandyOverhaul.ps1 -StockGameDir "D:\Games\GTA6" -MirrorGameDir "D:\Games\GTA6-Mandy" -LauncherDir "D:\Games\VODKA-Mandy" -VoicePackDir "D:\Downloads\mandy-voice-pack" -ViceRpfExe "D:\Tools\vicerpf.exe"
+  .\Install-MandyOverhaul.ps1 -StockGameDir "D:\Games\XboxTitle" -MirrorGameDir "D:\Games\XboxTitle-Mandy" -LauncherDir "D:\Games\VODKA-Mandy" -VoicePackDir "D:\Downloads\mandy-voice-pack" -ViceRpfExe "D:\Tools\vicerpf.exe"
 
 .EXAMPLE
   # Verify an existing patched mirror:
-  .\Install-MandyOverhaul.ps1 -StockGameDir "D:\Games\GTA6" -MirrorGameDir "D:\Games\GTA6-Mandy" -VerifyOnly
+  .\Install-MandyOverhaul.ps1 -StockGameDir "D:\Games\XboxTitle" -MirrorGameDir "D:\Games\XboxTitle-Mandy" -VerifyOnly
 #>
 [CmdletBinding()]
 param(
@@ -384,7 +384,7 @@ if ([string]::IsNullOrWhiteSpace($StockGameDir)) {
 $stockFull  = [System.IO.Path]::GetFullPath($StockGameDir).TrimEnd('\')
 $mirrorFull = [System.IO.Path]::GetFullPath($MirrorGameDir).TrimEnd('\')
 if ($stockFull.Equals($mirrorFull, [System.StringComparison]::OrdinalIgnoreCase)) {
-    throw "MirrorGameDir MUST be a separate folder from StockGameDir. Never patch stock GTA 6 in place!"
+    throw "MirrorGameDir MUST be a separate folder from StockGameDir. Never patch stock game in place!"
 }
 $stockExe = Join-Path $stockFull 'game_scarlett_master.exe'
 if (-not (Test-Path $stockExe)) {

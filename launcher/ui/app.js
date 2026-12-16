@@ -122,9 +122,9 @@
       notice.hidden = true;
     }
 
-    // Step 1: Stock GTA 6 + Mirror location
+    // Step 1: stock game + Mirror location
     $("stock-path").textContent = st.stock_game_dir || "Not selected yet";
-    $("install-mirror-path").textContent = st.mirror_game_dir || "Auto-placed beside stock GTA 6";
+    $("install-mirror-path").textContent = st.mirror_game_dir || "Auto-placed beside stock game";
     $("btn-open-mirror-1").disabled = !st.mirror_exists;
     const s1State = $("stock-state");
     if (st.stock_valid) {
@@ -136,7 +136,7 @@
       s1State.className = "state bad";
       $("step1").classList.remove("done");
     } else {
-      s1State.textContent = "Pick the folder containing your unmodified GTA 6 files";
+      s1State.textContent = "Pick the folder containing your unmodified the Xbox title files";
       s1State.className = "state warn";
       $("step1").classList.remove("done");
     }
@@ -191,7 +191,7 @@
         $("step3").classList.add("done");
       }
     } else if (!st.mirror_same_drive && !st.allow_full_copy) {
-      iState.textContent = "Mirror folder is on a different drive than stock GTA 6 — change Mirror in Settings to the same drive.";
+      iState.textContent = "Mirror folder is on a different drive than stock game — change Mirror in Settings to the same drive.";
       iState.className = "state bad";
       $("step3").classList.remove("done");
     } else {
@@ -231,10 +231,10 @@
     setVal("ov-latest", st.latest_release ? st.latest_release.tag : "Unknown", st.latest_release ? "ok" : "warn");
 
     // Settings tab
-    $("mirror-path").textContent = st.mirror_game_dir || "Auto-placed beside stock GTA 6";
+    $("mirror-path").textContent = st.mirror_game_dir || "Auto-placed beside stock game";
     const mState = $("mirror-state");
     if (!st.mirror_same_drive) {
-      mState.textContent = "Different drive from stock GTA 6 (hardlinks require same NTFS drive).";
+      mState.textContent = "Different drive from stock game (hardlinks require same NTFS drive).";
       mState.className = "state bad";
     } else if (st.mirror_exists) {
       mState.textContent = "Mirror present on same drive (zero-space hardlinks supported).";
@@ -257,11 +257,11 @@
     play.querySelector("span").textContent = st.game_running ? "Running" : "Play";
 
     if (st.game_running) {
-      $("help").textContent = "Close GTA 6 / VODKA / LARP before installing, repairing, or uninstalling.";
+      $("help").textContent = "Close the Xbox title / VODKA / LARP before installing, repairing, or uninstalling.";
     } else if (st.ready_to_play) {
       $("help").textContent = `All set! Click PLAY to launch ${st.launcher_kind.toUpperCase()} pointed at your isolated Mandy Overhaul mirror.`;
     } else if (!st.stock_valid) {
-      $("help").textContent = "Step 1: Browse to your unmodified GTA 6 (1.0.2.1) folder containing game_scarlett_master.exe.";
+      $("help").textContent = "Step 1: Browse to your unmodified the Xbox title (1.0.2.1) folder containing game_scarlett_master.exe.";
     } else if (st.launcher_kind === "none") {
       $("help").textContent = "Step 2: Browse to a dedicated standalone VODKA (recommended) or LARP folder.";
     } else {
@@ -421,7 +421,7 @@
   $("btn-uninstall-dll").onclick = async () => {
     const ok = await confirmModal(
       "Remove Mod DLL",
-      "Remove mandy_overhaul.dll from your VODKA/LARP mods folder and point VODKA back to stock GTA 6?\nYour patched mirror and saves will be kept."
+      "Remove mandy_overhaul.dll from your VODKA/LARP mods folder and point VODKA back to stock game?\nYour patched mirror and saves will be kept."
     );
     if (!ok) return;
     try {
@@ -434,7 +434,7 @@
   $("btn-uninstall-all").onclick = async () => {
     const ok = await confirmModal(
       "Remove Mod DLL + Isolated Mirror",
-      "Remove mandy_overhaul.dll AND permanently delete the isolated game-mandy-overhaul mirror folder?\n\nYour stock GTA 6 folder and saves will NOT be touched."
+      "Remove mandy_overhaul.dll AND permanently delete the isolated game-mandy-overhaul mirror folder?\n\nYour stock game folder and saves will NOT be touched."
     );
     if (!ok) return;
     try {

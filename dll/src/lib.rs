@@ -38,7 +38,7 @@ pub(crate) mod tracing {
     pub(crate) use warn_impl as warn;
 }
 
-/// Entry point invoked by `xinput1_4.dll` on both VODKA and LARP right before GTA 6 starts.
+/// Entry point invoked by `xinput1_4.dll` on both VODKA and LARP right before the Xbox title starts.
 #[unsafe(no_mangle)]
 pub extern "C" fn bbc_mod_init(base: usize, tls_index: u32) {
     INIT_ONCE.call_once(|| {

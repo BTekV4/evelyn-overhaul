@@ -1,7 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 //! Mandy Overhaul Launcher — single-file GUI installer, updater, verifier, and launcher
-//! for the GTA 6 Mandy Total Conversion Overhaul (VODKA primary, LARP secondary).
+//! for the the Xbox title Mandy Total Conversion Overhaul (VODKA primary, LARP secondary).
 
 mod ttpf;
 
@@ -228,11 +228,7 @@ fn auto_detect_paths(cfg: &mut Config) {
     for drive in ["C:", "D:", "E:", "F:"] {
         let g = PathBuf::from(format!("{drive}\\Games"));
         if g.is_dir() {
-            roots.push(g.clone());
-            let gta = g.join("gta 6");
-            if gta.is_dir() {
-                roots.push(gta);
-            }
+            roots.push(g);
         }
     }
 
@@ -312,7 +308,7 @@ fn auto_detect_paths(cfg: &mut Config) {
         }
     }
 
-    // Find unmodified stock GTA 6 folder (prefer paths NOT containing mandy/mirror/test-builds)
+    // Find unmodified stock game folder (prefer paths NOT containing mandy/mirror/test-builds)
     if cfg.stock_game_dir.is_empty() {
         let mut best_stock: Option<(u8, PathBuf)> = None;
         for d in &dirs {
@@ -326,7 +322,7 @@ fn auto_detect_paths(cfg: &mut Config) {
                 }
                 continue;
             }
-            let score = if lower.ends_with("\\gta 6") || lower.ends_with("\\gta6") { 3 } else { 1 };
+            let score = if !lower.contains("test-builds") && !lower.contains("mirror") { 3 } else { 1 };
             if best_stock.as_ref().is_none_or(|(s, _)| score > *s) {
                 best_stock = Some((score, d.clone()));
             }
@@ -621,7 +617,7 @@ fn vodka_config_points_to_mirror(launcher_dir: &Path, mirror_dir: &Path) -> bool
 
 fn update_vodka_launcher_config(launcher_dir: &Path, target_game_dir: &Path) -> Result<(), String> {
     // Ensure portable mode marker exists so VODKA reads/writes <launcher_dir>\launcher-config.json
-    // instead of %APPDATA%\app.skuza.vodka\launcher-config.json (which may point to stock GTA 6).
+    // instead of %APPDATA%\app.skuza.vodka\launcher-config.json (which may point to stock game).
     let portable_marker = launcher_dir.join("vodka-portable.txt");
     if !portable_marker.exists() {
         fs::write(&portable_marker, b"")
@@ -1097,7 +1093,7 @@ fn sync_isolated_mirror(
     if mirror_dir.exists() {
         let norm_mirror = fs::canonicalize(mirror_dir).unwrap_or_else(|_| mirror_dir.to_path_buf());
         if norm_stock == norm_mirror {
-            return Err("Mirror folder MUST be separate from your stock GTA 6 folder!".into());
+            return Err("Mirror folder MUST be separate from your stock game folder!".into());
         }
     }
     fs::create_dir_all(mirror_dir).map_err(|e| format!("create mirror dir: {e}"))?;
@@ -1135,7 +1131,7 @@ fn sync_isolated_mirror(
             Err(err_code) => {
                 if !allow_full_copy {
                     let hint = match err_code {
-                        17 => "Your mirror folder is on a different drive than stock GTA 6. Put the mirror on the SAME drive for instant zero-space hardlinks.",
+                        17 => "Your mirror folder is on a different drive than stock game. Put the mirror on the SAME drive for instant zero-space hardlinks.",
                         5 => "Windows denied creating an NTFS hardlink (error 5: stock files are read-only or need elevated permissions).",
                         _ => "NTFS hardlinking failed.",
                     };
@@ -1190,7 +1186,7 @@ fn run_install_pipeline(
     installed_tag: &str,
 ) -> Result<(), String> {
     if is_game_or_emu_running() {
-        return Err("GTA 6, VODKA, or LARP is currently running. Close it before installing.".into());
+        return Err("the Xbox title, VODKA, or LARP is currently running. Close it before installing.".into());
     }
     let stock_dir = PathBuf::from(&cfg.stock_game_dir);
     let mirror_dir = PathBuf::from(&cfg.mirror_game_dir);
@@ -1198,7 +1194,7 @@ fn run_install_pipeline(
 
     let stock_exe = stock_dir.join("game_scarlett_master.exe");
     if !stock_exe.is_file() {
-        return Err("Stock GTA 6 folder is missing game_scarlett_master.exe.".into());
+        return Err("stock game folder is missing game_scarlett_master.exe.".into());
     }
     let (kind, _, loader_dir, mods_dir) = launcher_layout(&launcher_dir);
     if kind == "none" {
@@ -1424,7 +1420,7 @@ async fn check_update(state: State<'_, Arc<AppState>>) -> Result<Status, String>
 async fn pick_stock_dir(state: State<'_, Arc<AppState>>) -> Result<Status, String> {
     let picked = tauri::async_runtime::spawn_blocking(|| {
         rfd::FileDialog::new()
-            .set_title("Select your unmodified GTA 6 (1.0.2.1) folder")
+            .set_title("Select your unmodified the Xbox title (1.0.2.1) folder")
             .pick_folder()
     })
     .await
@@ -1447,7 +1443,7 @@ async fn pick_stock_dir(state: State<'_, Arc<AppState>>) -> Result<Status, Strin
 async fn pick_mirror_dir(state: State<'_, Arc<AppState>>) -> Result<Status, String> {
     let picked = tauri::async_runtime::spawn_blocking(|| {
         rfd::FileDialog::new()
-            .set_title("Choose isolated patched mirror folder (same drive as GTA 6 recommended)")
+            .set_title("Choose isolated patched mirror folder (same drive as the Xbox title recommended)")
             .pick_folder()
     })
     .await
@@ -1947,7 +1943,7 @@ async fn verify_install(app: AppHandle, state: State<'_, Arc<AppState>>) -> Resu
 #[tauri::command]
 async fn uninstall_mod(state: State<'_, Arc<AppState>>, delete_mirror: bool) -> Result<Status, String> {
     if is_game_or_emu_running() {
-        return Err("Close GTA 6 / VODKA / LARP before uninstalling.".into());
+        return Err("Close the Xbox title / VODKA / LARP before uninstalling.".into());
     }
     let cfg = state.cfg.lock().unwrap().clone();
     let launcher = PathBuf::from(&cfg.launcher_dir);
@@ -1977,7 +1973,7 @@ async fn uninstall_mod(state: State<'_, Arc<AppState>>, delete_mirror: bool) -> 
         let norm_s = fs::canonicalize(&stock).ok();
         let norm_m = fs::canonicalize(&mirror).ok();
         if norm_s.is_some() && norm_s == norm_m {
-            return Err("Refused to delete stock GTA 6 folder!".into());
+            return Err("Refused to delete stock game folder!".into());
         }
         fs::remove_dir_all(&mirror).map_err(|e| format!("remove mirror: {e}"))?;
     }
@@ -1994,7 +1990,7 @@ async fn uninstall_mod(state: State<'_, Arc<AppState>>, delete_mirror: bool) -> 
 #[tauri::command]
 async fn launch_game(state: State<'_, Arc<AppState>>) -> Result<Status, String> {
     if is_game_or_emu_running() {
-        return Err("VODKA / LARP / GTA 6 is already running. Close it first so the Mandy Overhaul mirror path is loaded cleanly.".into());
+        return Err("VODKA / LARP / the Xbox title is already running. Close it first so the Mandy Overhaul mirror path is loaded cleanly.".into());
     }
     let cfg = state.cfg.lock().unwrap().clone();
     let launcher = PathBuf::from(&cfg.launcher_dir);
@@ -2191,8 +2187,8 @@ mod tests {
 
     #[test]
     fn detect_story000_mode_real_mirror_if_present() {
-        let stock = Path::new(r"C:\Games\gta 6\GTA 6");
-        let mirror = Path::new(r"C:\Games\gta 6\test-builds\game-mandy-overhaul");
+        let stock = Path::new(r"C:\Games\XboxTitle\Game");
+        let mirror = Path::new(r"C:\Games\XboxTitle\test-builds\game-mandy-overhaul");
         if stock.join("pack").join("story000").join("story000.rpf").is_file()
             && mirror.join("pack").join("story000").join("story000.rpf").is_file()
         {
@@ -2209,7 +2205,7 @@ mod tests {
         let fake = dir.join("xinput1_4.dll");
         fs::write(&fake, vec![0u8; 1024]).unwrap();
         assert!(!is_bbc_xinput_loader(&fake));
-        let real = Path::new(r"C:\Games\gta 6\test-builds\vodka-mandy-overhaul\xinput1_4.dll");
+        let real = Path::new(r"C:\Games\XboxTitle\test-builds\vodka-mandy-overhaul\xinput1_4.dll");
         if real.is_file() {
             assert!(is_bbc_xinput_loader(real));
         }

@@ -3,7 +3,7 @@ name = "mandy-overhaul-launcher"
 version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "One-click GUI installer, updater, and launcher for the GTA 6 Mandy Total Conversion Overhaul (VODKA + LARP)"
+description = "One-click GUI installer, updater, and launcher for the the Xbox title Mandy Total Conversion Overhaul (VODKA + LARP)"
 
 [[bin]]
 name = "Mandy-Overhaul-Launcher"

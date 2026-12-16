@@ -9,7 +9,7 @@
 >
 > This overhaul installs runtime hooks across ped creation/swap, the native radial weapon/item/clothes wheel, hair salon & safehouse mirror catalogs, skeletal/shape muscle scaling, text labels, and RPF8 signature verification. Running it alongside `bbc_mods.dll` or other gameplay/wardrobe DLLs in the same `mods\` folder can cause hook collisions, missing outfits/hair, broken menus, or crashes.
 >
-> **Recommended setup:** Always install Mandy Overhaul into a **dedicated, standalone VODKA (or LARP) folder** pointed at its own isolated hard-linked game mirror (`game-mandy-overhaul\`). Never mix it into an existing modded install or patch your stock `GTA 6\` folder in place.
+> **Recommended setup:** Always install Mandy Overhaul into a **dedicated, standalone VODKA (or LARP) folder** pointed at its own isolated hard-linked game mirror (`game-mandy-overhaul\`). Never mix it into an existing modded install or patch your stock `the Xbox title\` folder in place.
 
 > [!IMPORTANT]
 > **No Support for Third-Party Mods or Other Frameworks:** We do **not** provide support or compatibility for other mods or other people's frameworks/loaders. Do **not** ask or open issues requesting support for external mods or frameworks — it will not happen.
@@ -68,7 +68,7 @@ mandy-overhaul/
 No PowerShell, no manual zip extraction, and no hunting for `vicerpf.exe` or `xinput1_4.dll`:
 
 1. Download **`Mandy-Overhaul-Launcher.exe`** from the [GitHub Releases](https://github.com/fxceless/mandy-overhaul/releases) page and run it.
-2. **Step 1:** Click **Browse** and pick your unmodified GTA 6 (`1.0.2.1`) folder (never modified — a separate zero-space mirror is created beside it automatically).
+2. **Step 1:** Click **Browse** and pick your unmodified the Xbox title (`1.0.2.1`) folder (never modified — a separate zero-space mirror is created beside it automatically).
 3. **Step 2:** Click **Browse** and pick a **dedicated standalone VODKA** (recommended) or LARP folder.
 4. **Step 3:** Leave **Include Full AI Voice Pack** checked (or uncheck for Lite Mode) and click **Install**.
    - Automatically downloads & SHA-256-verifies the official release zips, builds the isolated mirror, patches all 6 `.ttpf` texture stores natively, runs bundled `vicerpf.exe` to rebuild `data.rpf` / `textures.rpf` / `story000.rpf`, installs `xinput1_4.dll` + `mods\mandy_overhaul.dll`, and points VODKA's `launcher-config.json` at your mirror.
@@ -79,7 +79,7 @@ No PowerShell, no manual zip extraction, and no hunting for `vicerpf.exe` or `xi
 ### Advanced / CLI Install (`Install-MandyOverhaul.ps1`)
 
 #### Prerequisites
-1. An unmodified Xbox Series X/S GTA 6 **`1.0.2.1`** folder (read-only source; never modified).
+1. An unmodified Xbox Series X/S the Xbox title **`1.0.2.1`** folder (read-only source; never modified).
 2. A **standalone VODKA** (recommended) or **LARP** copy with the `xinput1_4.dll` mod loader (bundled in `mandy-overhaul-core-*.zip` under `tools\`).
 3. `vicerpf.exe` (bundled in `mandy-overhaul-core-*.zip` under `tools\`, MIT licensed).
 4. *(Optional)* The separately hosted **Mandy AI Voice Pack** (~3.3 GB) if you want full Mandy voice & cutscene audio in addition to text/textures/gameplay.
@@ -90,9 +90,9 @@ Run PowerShell from the repository root (make sure VODKA/LARP and the game are c
 
 ```powershell
 .\Install-MandyOverhaul.ps1 `
-    -StockGameDir  "C:\Games\gta 6\GTA 6" `
-    -MirrorGameDir "C:\Games\gta 6\game-mandy-overhaul" `
-    -LauncherDir   "C:\Games\gta 6\vodka-mandy-overhaul" `
+    -StockGameDir  "C:\Games\XboxTitle\Game" `
+    -MirrorGameDir "C:\Games\XboxTitle\game-mandy-overhaul" `
+    -LauncherDir   "C:\Games\XboxTitle\vodka-mandy-overhaul" `
     -ViceRpfExe    "C:\Tools\vicerpf.exe"
 ```
 
@@ -102,9 +102,9 @@ Download both Voice Pack release zips (`mandy-overhaul-voice-pack-part1.zip` and
 
 ```powershell
 .\Install-MandyOverhaul.ps1 `
-    -StockGameDir  "C:\Games\gta 6\GTA 6" `
-    -MirrorGameDir "C:\Games\gta 6\game-mandy-overhaul" `
-    -LauncherDir   "C:\Games\gta 6\vodka-mandy-overhaul" `
+    -StockGameDir  "C:\Games\XboxTitle\Game" `
+    -MirrorGameDir "C:\Games\XboxTitle\game-mandy-overhaul" `
+    -LauncherDir   "C:\Games\XboxTitle\vodka-mandy-overhaul" `
     -VoicePackDir  "C:\Downloads\mandy-voice-pack" `
     -ViceRpfExe    "C:\Tools\vicerpf.exe"
 ```
@@ -116,8 +116,8 @@ Download both Voice Pack release zips (`mandy-overhaul-voice-pack-part1.zip` and
 ### Verifying an Existing Install
 ```powershell
 .\Install-MandyOverhaul.ps1 `
-    -StockGameDir  "C:\Games\gta 6\GTA 6" `
-    -MirrorGameDir "C:\Games\gta 6\game-mandy-overhaul" `
+    -StockGameDir  "C:\Games\XboxTitle\Game" `
+    -MirrorGameDir "C:\Games\XboxTitle\game-mandy-overhaul" `
     -VerifyOnly
 ```
 
@@ -169,4 +169,4 @@ Because this is an early **Work in Progress** release, please be aware of what i
 
 ## License
 
-`mandy_overhaul.dll` and the tooling/scripts in this repository are licensed under **GPL-3.0-or-later** (see `LICENSE`). All GTA 6 game assets remain the property of Rockstar Games / Take-Two Interactive; no original game archives are distributed here.
+`mandy_overhaul.dll` and the tooling/scripts in this repository are licensed under **GPL-3.0-or-later** (see `LICENSE`). All the Xbox title game assets remain the property of their respective copyright holders; no original game archives are distributed here.

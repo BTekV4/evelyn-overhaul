@@ -7,7 +7,7 @@
 //! - Otherwise, `DllMain` patches the host runner's (`vodka.exe` / `larp.exe`) IAT slot for
 //!   `LoadLibraryExW` (zero `LoadLibraryW` or file I/O under the loader lock), captures
 //!   `title_base` and `title_tls_index` before `tls::redirect`, arms a one-shot 14-byte
-//!   trampoline at GTA 6's `mainCRTStartup` (`base + 0x056A_1EC8`), and runs
+//!   trampoline at the game's `mainCRTStartup` (`base + 0x056A_1EC8`), and runs
 //!   `bbc_mod_init(base, tls_index)` (including the RPF9 signature bypass) right before the title
 //!   executes its first instruction.
 
