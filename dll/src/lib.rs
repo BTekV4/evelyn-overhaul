@@ -6,6 +6,7 @@
 
 pub(crate) mod larp_loader;
 
+mod body_preset;
 mod hook;
 mod log;
 mod mandy_hair;
@@ -47,10 +48,11 @@ pub extern "C" fn bbc_mod_init(base: usize, tls_index: u32) {
         rpf_sig::install(base);
         text_labels::install(base);
         mandy_swap::install(base);
-        // EVELYN v0.1: these modules are still built around Mandy's own data (muscle baselines,
-        // hair / hair-color catalog ids, tone-matched nude items) and are disabled until their
-        // Evelyn values are known.
-        // mandy_muscle::install(base);
+        body_preset::install(base);
+        mandy_muscle::install(base);
+        // EVELYN v0.2: these modules are still built around Mandy's own data (hair / hair-color
+        // catalog ids and tone-matched nude items) and are disabled until their Evelyn values
+        // are known.
         // mandy_hair::install(base);
         // undress::install(base);
         log::line(format_args!("mandy-overhaul universal DLL init complete"));

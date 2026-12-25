@@ -49,8 +49,8 @@ const LOOKUP_FLEX31266_PROLOGUE: &[u8] = &[
     0xC6,
 ];
 
-const MANDY_BODYUPPERS: u32 = 0x806B_7D17;
-const MANDY_BODYLOWERS: u32 = 0x2D33_8191;
+const MANDY_BODYUPPERS: u32 = 0x2E98_3408; // Evelyn Andrews bodyuppers
+const MANDY_BODYLOWERS: u32 = 0x26ED_03A6; // Evelyn Andrews bodylowers
 
 const TIER_BASELINE: u32 = 0;
 const TIER_ATHLETIC: u32 = 1;
@@ -136,18 +136,18 @@ const NS_BODY_EXPR: u64 = 0x8332_88FB;
 /// Exact 12 orthogonal muscle channels: `(expr_hash, rig_hash, mandy_stock_baseline)`.
 /// Verified 1:1 from `expr_psin.bin` and confirmed 12/12 in `LOD0/2/3_Body_Shapes_Female`.
 const MUSCLE_CHANNELS: [(u32, u32, f32); 12] = [
-    (0x9ce1_3ca4, 0x083e_8443, 0.2), // gcmuscleback
-    (0x9e38_a73e, 0x860a_629a, 0.2), // gcmusclebelly
-    (0x1342_f586, 0x2267_feeb, 0.4), // gcmusclebutt (Mandy starts at 0.4 -> scales to 1.0)
-    (0x38e8_3680, 0x798a_a11f, 0.0), // gcmusclecalf (Mandy starts at 0.0 -> scales to 1.0)
-    (0xacc9_e540, 0xf8ca_1901, 0.2), // gcmusclechest
-    (0x10e5_dba7, 0x33c4_e1ea, 0.2), // gcmuscleforearm
-    (0x2bae_83f2, 0xfc1a_aed3, 0.2), // gcmusclehip
-    (0x020f_bae0, 0x3f08_8cd7, 0.2), // gcmusclemuffin
-    (0xaf12_3d68, 0x97d1_11cf, 0.2), // gcmuscleneck
-    (0xf499_2b1f, 0xab82_da7b, 0.2), // gcmuscleshoulder
-    (0x5e04_6bf7, 0x9e37_dc2e, 0.0), // gcmusclethigh (Mandy starts at 0.0 -> scales to 1.0)
-    (0x7f76_781d, 0x3765_7a6b, 0.2), // gcmuscleupperarm
+    (0x9ce1_3ca4, 0x083e_8443, 0.0), // gcmuscleback
+    (0x9e38_a73e, 0x860a_629a, 0.0), // gcmusclebelly
+    (0x1342_f586, 0x2267_feeb, 0.85), // gcmusclebutt (Evelyn preset 0.85 -> scales to 1.0)
+    (0x38e8_3680, 0x798a_a11f, 0.1), // gcmusclecalf (Evelyn preset 0.1 -> scales to 1.0)
+    (0xacc9_e540, 0xf8ca_1901, 0.0), // gcmusclechest
+    (0x10e5_dba7, 0x33c4_e1ea, 0.0), // gcmuscleforearm
+    (0x2bae_83f2, 0xfc1a_aed3, 0.0), // gcmusclehip
+    (0x020f_bae0, 0x3f08_8cd7, 0.0), // gcmusclemuffin
+    (0xaf12_3d68, 0x97d1_11cf, 0.0), // gcmuscleneck
+    (0xf499_2b1f, 0xab82_da7b, 0.0), // gcmuscleshoulder
+    (0x5e04_6bf7, 0x9e37_dc2e, 0.1), // gcmusclethigh (Evelyn preset 0.1 -> scales to 1.0)
+    (0x7f76_781d, 0x3765_7a6b, 0.0), // gcmuscleupperarm
 ];
 
 /// Exact 12 weight channels: `(expr_hash, pos_rig_hash, neg_rig_hash, mandy_base, lucia_heavy_delta, lean_delta)`.
@@ -158,15 +158,15 @@ const MUSCLE_CHANNELS: [(u32, u32, f32); 12] = [
 const WEIGHT_CHANNELS: [(u32, u32, u32, f32, f32, f32); 12] = [
     (0x8d9f_6acf, 0x722b_3991, 0xe794_22cf, 0.00, 0.25, -0.20), // gcweightback
     (0x3ce4_43f0, 0xefc8_58c0, 0x74a5_940e, 0.00, 0.30, -0.20), // gcweightbelly
-    (0x7d60_5fdc, 0xb65f_7951, 0x1d70_bfc2, 0.20, 0.30, -0.20), // gcweightbutt (0.20 -> 0.50 heavy, 0.00 lean)
-    (0x04c1_466f, 0x4c92_b04a, 0xb392_5c52, 0.20, 0.35, -0.20), // gcweightcalf (0.20 -> 0.55 heavy, 0.00 lean)
-    (0x4c36_e931, 0xfbc1_8785, 0x4716_4eb7, 0.00, 0.24, -0.20), // gcweightchest
+    (0x7d60_5fdc, 0xb65f_7951, 0x1d70_bfc2, 0.30, 0.30, -0.20), // gcweightbutt (Evelyn preset 0.30)
+    (0x04c1_466f, 0x4c92_b04a, 0xb392_5c52, 0.40, 0.35, -0.20), // gcweightcalf (Evelyn preset 0.40)
+    (0x4c36_e931, 0xfbc1_8785, 0x4716_4eb7, 0.20, 0.24, -0.20), // gcweightchest (Evelyn preset 0.20)
     (0xd58e_f471, 0x7e5f_130b, 0x49c5_ac98, 0.00, 0.25, -0.20), // gcweightforearm
-    (0x15d0_a4a8, 0x0978_bf99, 0x596b_89f1, 0.20, 0.30, -0.20), // gcweighthip (0.20 -> 0.50 heavy, 0.00 lean)
+    (0x15d0_a4a8, 0x0978_bf99, 0x596b_89f1, 0.40, 0.30, -0.20), // gcweighthip (Evelyn preset 0.40)
     (0xde96_eab6, 0xb0c8_1e7f, 0x9ffe_c641, 0.00, 0.30, -0.20), // gcweightmuffin
     (0x9ced_fc34, 0x3346_33c1, 0xefc4_dbff, 0.00, 0.30, -0.20), // gcweightneck
     (0x4fa3_7eea, 0x6d82_64ca, 0xfb03_9566, 0.00, 0.25, -0.20), // gcweightshoulder
-    (0x8ab1_6cde, 0x525a_6395, 0x7636_ca63, 0.40, 0.25, -0.25), // gcweightthigh (0.40 -> 0.65 heavy, 0.15 lean)
+    (0x8ab1_6cde, 0x525a_6395, 0x7636_ca63, 0.40, 0.25, -0.25), // gcweightthigh (Evelyn preset 0.40)
     (0x488a_afc9, 0xc8a4_1369, 0x5a70_29e5, 0.00, 0.25, -0.20), // gcweightupperarm
 ];
 

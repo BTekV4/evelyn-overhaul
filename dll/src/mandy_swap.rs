@@ -1821,6 +1821,7 @@ extern "C" fn script_tick() {
             if tick_due {
                 crate::mandy_hair::tick();
                 crate::mandy_muscle::tick(now);
+                crate::body_preset::tick(now);
                 let has_work = HAS_WORK.load(Ordering::Acquire) || HAS_NPC_WORK.load(Ordering::Acquire);
                 let has_story = HAS_STORY.load(Ordering::Acquire)
                     || HAS_NPC_STORY.load(Ordering::Acquire)
