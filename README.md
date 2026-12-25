@@ -18,7 +18,7 @@ It keeps our own Italian voice pack (Giorgia voice) and leaves the game texts wi
 | default hair `0x4f8b73eb`, hair color `0x5d788b10` | hair `0xbf1795af` (hair color not identified yet) |
 | `mandy_muscle` baselines from Mandy's shape (`0xd915aece`) | baselines from Evelyn's own body controls |
 | `mandy_hair` (Mandy hairstyle in hair salons) | disabled (still uses Mandy ids) |
-| `undress` wheel (Mandy-tone nude items) | disabled (still uses Mandy ids) |
+| `undress` wheel (tone-matched nude items) | re-enabled: nipples `0x768f20fb` (Evelyn's nearest per BARE_NEAREST on her uppers `0x2e983408`), genitals `0x1ee1efb2` (tone within 1 RGB unit), pubic `0x1058a252`; the tone model `0x60c2ed33168ca0ab` is requested again |
 | text patches `Lucia -> Mandy` in `patches/rpf_lite` | not used: the texts keep "Lucia" |
 | 3.3 GB Mandy voice pack | our `story000.rpf` (Giorgia voice, Italian) |
 

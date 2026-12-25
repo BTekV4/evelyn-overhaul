@@ -92,7 +92,11 @@ const MANDY_KEY: u64 = 0x0f44_9c92_0c32_c876;
 /// Dancer ped model (`packs.rpf@3a60010`) that registers BOTH Mandy's skintone-matched nipples
 /// (`0x768f_20fb`) AND Mandy's skintone-matched female genitals (`0x1ee1_efb2`, lower diffuse
 /// `0x02c1b0930d8c1f3f`, byte-for-byte identical to Mandy's `bodylowers` `0x2d33_8191`).
-const MANDY_TONE_MODEL_KEY: u64 = 0; // Evelyn tone model not identified: lookup(0) is None (graceful)
+// Tone model ("dancer", packs.rpf@3a60010): registers the skintone-matched nude pieces.
+// Evelyn's skin tone is within 1 RGB unit of it (179/136/122 upper / 174/136/125 lower vs 181/138/123
+// and 175/136/124), so its nipples 0x768f20fb (exactly Evelyn's nearest, BARE_NEAREST 0x2e983408->0x768f20fb)
+// and genitals 0x1ee1efb2 are used for her too.
+const MANDY_TONE_MODEL_KEY: u64 = 0x60c2_ed33_168c_a0ab;
 
 const MANDY_BODY_UPPERS: u32 = 0x2e98_3408; // Evelyn bodyuppers (modmee: upper 2e983408)
 const MANDY_BODY_LOWERS: u32 = 0x26ed_03a6; // Evelyn bodylowers (modmee: lower 26ed03a6)
@@ -112,8 +116,8 @@ const MANDY_BODY: [u32; 9] = [
     0xbf17_95af, // Evelyn default hair (hair kit BF1795AF)
     0,           // hair color: not identified yet
     0,           // bodyshape preset: not identified yet
-    0,           // tone-matched nipples: not identified yet
-    0,           // tone-matched genitals: not identified yet
+    0x768f_20fb, // tone-matched nipples (same piece as Evelyn's nearest)
+    0x1ee1_efb2, // tone-matched female genitals (skin 175/136/124 vs Evelyn 174/136/125)
     0x1058_a252, // shared fr1 pubic hair
 ];
 
