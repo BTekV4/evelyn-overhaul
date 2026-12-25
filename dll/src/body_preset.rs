@@ -49,6 +49,7 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static SITES_OK: AtomicBool = AtomicBool::new(false);
 static LAST_POLL_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_PED: AtomicUsize = AtomicUsize::new(0);
+static SET_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub fn install(base: usize) {
     BASE.store(base, Ordering::Release);
@@ -165,28 +166,22 @@ fn dof_values(s: usize) -> Vec<(u32, f32)> {
     out
 }
 
-/// Polls the played ped once a second and re-applies our preset body controls when they differ.
-pub fn tick(now: u64) {
+/// Compares the ped's body controls with the preset and writes back any that differ.
+/// Returns `(set, found)`. Callable from the bodyshape re-apply hook (no throttle).
+pub fn apply_ped(ped: usize) -> (usize, usize) {
     if !SITES_OK.load(Ordering::Acquire) {
-        return;
+        return (0, 0);
     }
-    if now.saturating_sub(LAST_POLL_MS.load(Ordering::Relaxed)) < 1000 {
-        return;
-    }
-    LAST_POLL_MS.store(now, Ordering::Relaxed);
-    let Some(ped) = crate::mandy_swap::player_ped() else {
-        return;
-    };
-    if !crate::mandy_swap::on_lucias_model(ped) {
-        return;
+    if ped < 0x1_0000 || !crate::mandy_swap::on_lucias_model(ped) {
+        return (0, 0);
     }
     let base = BASE.load(Ordering::Relaxed);
     let Some(s) = store_of(base, ped) else {
-        return;
+        return (0, 0);
     };
     let cur = dof_values(s);
     if cur.is_empty() {
-        return;
+        return (0, 0);
     }
     let muscle_on = crate::mandy_muscle::controlling();
     let mut set = 0usize;
@@ -200,9 +195,27 @@ pub fn tick(now: u64) {
             if (v - want).abs() > 0.002 {
                 set_float_param(base, s, id, want);
                 set += 1;
+                if SET_LOGS.fetch_add(1, Ordering::Relaxed) < 40 {
+                    log::line(format_args!(
+                        "body_preset: id={id:08x} was={v:.4} -> {want:.4} ped={ped:#x}"
+                    ));
+                }
             }
         }
     }
+    (set, found)
+}
+
+/// Polls the played ped once a second and re-applies our preset body controls when they differ.
+pub fn tick(now: u64) {
+    if now.saturating_sub(LAST_POLL_MS.load(Ordering::Relaxed)) < 1000 {
+        return;
+    }
+    LAST_POLL_MS.store(now, Ordering::Relaxed);
+    let Some(ped) = crate::mandy_swap::player_ped() else {
+        return;
+    };
+    let (set, found) = apply_ped(ped);
     let ped_changed = LAST_PED.swap(ped, Ordering::Relaxed) != ped;
     if set > 0 || ped_changed {
         log::line(format_args!(

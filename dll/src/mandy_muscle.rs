@@ -586,6 +586,9 @@ unsafe extern "system" fn hook_apply_bodyshape(ped_cloth_comp: usize, apply_shap
         return;
     }
     apply_for_mandy_ped(ped, "rebuild");
+    // The game just reset the body-controls to the stock shape: re-apply our body preset at once
+    // (otherwise the 1 s poll fixes it a moment later, visible as the chest changing size).
+    let _ = crate::body_preset::apply_ped(ped);
 }
 
 /// Called from `mandy_swap`'s script-thread tick: polls `MUSCLE` (`attr 0x1D`) and `BODYWEIGHT`

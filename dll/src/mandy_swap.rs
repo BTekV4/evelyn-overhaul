@@ -1844,6 +1844,47 @@ fn put_pieces_atomic(ped: usize, steps: &[Step]) -> Result<(), u8> {
     }
 }
 
+static ANATOMY_NEXT_MS: AtomicU64 = AtomicU64::new(0);
+static ANATOMY_LOGS: AtomicU32 = AtomicU32::new(0);
+static ANATOMY_TRIES: [AtomicU32; 3] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+
+/// Keeps Evelyn's bare layers (nipples, vulva, pubic hair) worn on the played ped even when the
+/// game applies a shop/story outfit that does not carry them (what Modmee's anatomy did for a
+/// body-swap look: the body's own layers on every look, dressed or not).
+fn anatomy_tick(now: u64) {
+    if now < ANATOMY_NEXT_MS.load(Ordering::Relaxed) {
+        return;
+    }
+    ANATOMY_NEXT_MS.store(now + 500, Ordering::Relaxed);
+    let Some(ped) = player_ped() else {
+        return;
+    };
+    if !on_lucias_model(ped) {
+        return;
+    }
+    let cur = worn(ped);
+    for (k, &(item, _slot)) in EVELYN_ANATOMY.iter().enumerate() {
+        if cur.iter().any(|w| w.item == item) {
+            ANATOMY_TRIES[k].store(0, Ordering::Relaxed);
+            continue;
+        }
+        if !item_def_exists(item) {
+            continue;
+        }
+        if ANATOMY_TRIES[k].fetch_add(1, Ordering::Relaxed) >= 200 {
+            continue;
+        }
+        put_piece(ped, item, BASE_VARIANT, true);
+        if ANATOMY_LOGS.fetch_add(1, Ordering::Relaxed) < 60 {
+            log::line(format_args!("anatomy: ped={ped:#x} put {item:08x} (was missing)"));
+        }
+    }
+}
+
 extern "C" fn script_tick() {
     if IN_SCRIPT_TICK.with(|f| f.get()) {
         return;
@@ -1870,6 +1911,7 @@ extern "C" fn script_tick() {
                 crate::mandy_hair::tick();
                 crate::mandy_muscle::tick(now);
                 crate::body_preset::tick(now);
+                anatomy_tick(now);
                 let has_work = HAS_WORK.load(Ordering::Acquire) || HAS_NPC_WORK.load(Ordering::Acquire);
                 let has_story = HAS_STORY.load(Ordering::Acquire)
                     || HAS_NPC_STORY.load(Ordering::Acquire)
