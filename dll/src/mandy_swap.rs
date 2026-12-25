@@ -60,8 +60,16 @@ const LUCIA_NIPPLES: u32 = 0xc4a5_0ff5;
 /// are dropped as body and the skin shows nothing where they should be.
 const NUDE_SWAP: [(u32, u32, u32); 3] = [
     (0xc4a5_0ff5, 0x768f_20fb, SLOT_BODYNIPPLES), // nipples -> Evelyn's (her nearest bare layer)
-    (0x5ba5_864b, 0x3072_4411, 0xc8bc_4e01),      // female genitals -> Evelyn's own lower layer
+    (0x5ba5_864b, 0x1ee1_efb2, 0xc8bc_4e01),      // female genitals -> tone-model piece (Evelyn's 0x30724411 has no holder loaded)
     (0x1058_a252, 0x1058_a252, 0xa228_cc57),      // shared fr1 pubic hair
+];
+
+/// Evelyn's anatomy worn with every look, dressed or not (what Modmee's anatomy did for the played
+/// body): her nipples, vulva and pubic hair, so any revealing outfit shows them.
+const EVELYN_ANATOMY: [(u32, u32); 3] = [
+    (0x768f_20fb, SLOT_BODYNIPPLES),
+    (0x1ee1_efb2, 0xc8bc_4e01),
+    (0x1058_a252, 0xa228_cc57),
 ];
 static NUDE_SWAP_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const BASE_VARIANT: u32 = 0x44e2_1c90;
@@ -787,12 +795,18 @@ fn extract_clothing_from_pieces(
             }
         }
     }
+    // Modmee's anatomy for a body-swap look: the body's own bare layers always worn.
+    for &(item, slot) in &EVELYN_ANATOMY {
+        if item_def_exists(item) && !kept.iter().any(|&(k, _, _)| k == item) {
+            kept.push((item, BASE_VARIANT, slot));
+        }
+    }
     (kept, missing, summary)
 }
 
 /// Evelyn's bare-layer pieces (as worn on the swapped body): kept in live-worn snapshots so a
 /// revealing outfit does not lose its nipples/genitals on a re-snapshot.
-const EVELYN_NUDE: [u32; 3] = [0x768f_20fb, 0x3072_4411, 0x1058_a252];
+const EVELYN_NUDE: [u32; 3] = [0x768f_20fb, 0x1ee1_efb2, 0x1058_a252];
 
 /// Lock-free extraction of wearable clothing from a live ped's `worn()` list.
 fn extract_worn_clothing(cur: &[WornPiece]) -> ClothingList {
