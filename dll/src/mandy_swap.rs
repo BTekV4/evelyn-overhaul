@@ -1844,6 +1844,54 @@ fn put_pieces_atomic(ped: usize, steps: &[Step]) -> Result<(), u8> {
     }
 }
 
+/// Content tag the game needs ON to accept the women's lower (vulva) layer (Modmee's
+/// BARE_LOWER_TAG): with the tag off the game refuses the piece at insert (Modmee 12-15 notes).
+const BARE_LOWER_TAG: u64 = 0xE70F_1EC0_5867_9A99;
+const RVA_BN_TAG_SET: usize = 0x078A_94D8;
+const RVA_BN_TAG_ENABLE: usize = 0x0277_6A40;
+const BN_TAG_ENABLE_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x48, 0x8b, 0x05, 0x8e, 0x2a, 0x13,
+    0x05,
+];
+static TAG_LOGS: AtomicU32 = AtomicU32::new(0);
+
+fn bare_lower_tag_on() -> bool {
+    let b = BASE.load(Ordering::Relaxed);
+    if b == 0 {
+        return false;
+    }
+    let n = mem::u32(b + RVA_BN_TAG_SET + 4).unwrap_or(0);
+    if n == 0 || n > 4096 {
+        return false;
+    }
+    let data = mem::u64(b + RVA_BN_TAG_SET + 8).unwrap_or(0) as usize;
+    (0..n as usize).any(|i| mem::u64(data + i * 8).map(|v| v == BARE_LOWER_TAG).unwrap_or(false))
+}
+
+/// Switches the lower-layer content tag on (kept on for the session, like Modmee holds it while a
+/// lower layer is worn) so the game takes the vulva piece.
+fn ensure_bare_lower_tag() {
+    if bare_lower_tag_on() {
+        return;
+    }
+    let b = BASE.load(Ordering::Relaxed);
+    if b == 0 {
+        return;
+    }
+    let mut buf = [0u8; 18];
+    if !mem::bytes(b + RVA_BN_TAG_ENABLE, &mut buf) || buf != BN_TAG_ENABLE_PROLOGUE[..] {
+        if TAG_LOGS.fetch_add(1, Ordering::Relaxed) < 5 {
+            log::line(format_args!("anatomy: lower-layer tag site mismatch, vulva may be refused"));
+        }
+        return;
+    }
+    let f: extern "win64" fn(u64) = unsafe { std::mem::transmute(b + RVA_BN_TAG_ENABLE) };
+    f(BARE_LOWER_TAG);
+    if TAG_LOGS.fetch_add(1, Ordering::Relaxed) < 10 {
+        log::line(format_args!("anatomy: lower-layer content tag enabled"));
+    }
+}
+
 static ANATOMY_NEXT_MS: AtomicU64 = AtomicU64::new(0);
 static ANATOMY_LOGS: AtomicU32 = AtomicU32::new(0);
 static ANATOMY_TRIES: [AtomicU32; 3] = [
@@ -1860,6 +1908,7 @@ fn anatomy_tick(now: u64) {
         return;
     }
     ANATOMY_NEXT_MS.store(now + 500, Ordering::Relaxed);
+    ensure_bare_lower_tag();
     let Some(ped) = player_ped() else {
         return;
     };
