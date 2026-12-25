@@ -54,6 +54,16 @@ const RVA_ITEM_DEF: usize = 0x0006_5fb0;
 const RVA_IS_BODY_SLOT: usize = 0x011d_6060;
 const SLOT_BODYNIPPLES: u32 = 0x560b_fb65;
 const LUCIA_NIPPLES: u32 = 0xc4a5_0ff5;
+
+/// Lucia's bare-layer items carried by revealing outfits (e.g. ExtendedShops NPC clothing) ->
+/// Evelyn's tone-matched equivalents: (lucia item, evelyn item, slot). Without the swap they
+/// are dropped as body and the skin shows nothing where they should be.
+const NUDE_SWAP: [(u32, u32, u32); 3] = [
+    (0xc4a5_0ff5, 0x768f_20fb, SLOT_BODYNIPPLES), // nipples -> Evelyn's (her nearest bare layer)
+    (0x5ba5_864b, 0x3072_4411, 0xc8bc_4e01),      // female genitals -> Evelyn's own lower layer
+    (0x1058_a252, 0x1058_a252, 0xa228_cc57),      // shared fr1 pubic hair
+];
+static NUDE_SWAP_LOGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const BASE_VARIANT: u32 = 0x44e2_1c90;
 
 // Atomic clothing request & worn-list RVAs (verified against 0x143850c10).
@@ -749,6 +759,16 @@ fn extract_clothing_from_pieces(
     let mut kept = Vec::new();
     let mut summary = Vec::new();
     for &(item, variant) in raw {
+        if let Some(&(_, ev, slot)) = NUDE_SWAP.iter().find(|&&(src, _, _)| src == item) {
+            if item_def_exists(ev) {
+                kept.push((ev, variant, slot));
+                summary.push(format!("{item:08x}->{ev:08x}[nude swap]"));
+                if NUDE_SWAP_LOGS.fetch_add(1, Ordering::Relaxed) < 40 {
+                    log::line(format_args!("nude-swap: {item:08x} -> {ev:08x} (slot {slot:08x}) kept"));
+                }
+                continue;
+            }
+        }
         if excluded_body.contains(&item) || (also_exclude_mandy && MANDY_BODY.contains(&item)) {
             summary.push(format!("{item:08x}:{variant:08x}[BODY->skip]"));
             continue;
@@ -770,13 +790,18 @@ fn extract_clothing_from_pieces(
     (kept, missing, summary)
 }
 
+/// Evelyn's bare-layer pieces (as worn on the swapped body): kept in live-worn snapshots so a
+/// revealing outfit does not lose its nipples/genitals on a re-snapshot.
+const EVELYN_NUDE: [u32; 3] = [0x768f_20fb, 0x3072_4411, 0x1058_a252];
+
 /// Lock-free extraction of wearable clothing from a live ped's `worn()` list.
 fn extract_worn_clothing(cur: &[WornPiece]) -> ClothingList {
     cur.iter()
         .filter(|w| {
-            !LUCIA_BODY.contains(&w.item)
-                && !MANDY_BODY.contains(&w.item)
-                && (is_wearable_clothing_slot(w.slot) || KNOWN_EXTRA_CLOTHING.contains(&w.item))
+            EVELYN_NUDE.contains(&w.item)
+                || (!LUCIA_BODY.contains(&w.item)
+                    && !MANDY_BODY.contains(&w.item)
+                    && (is_wearable_clothing_slot(w.slot) || KNOWN_EXTRA_CLOTHING.contains(&w.item)))
         })
         .map(|w| (w.item, w.variant, w.slot))
         .collect()
@@ -1249,7 +1274,8 @@ unsafe extern "C" fn outfit_entered(regs: *mut Regs) {
                 }
             } else if kind_byte == 3 && is_player {
                 if let Some(ref pieces) = pre_pieces {
-                    let (clothes, missing, _) = extract_clothing_from_pieces(pieces, &LUCIA_BODY, true);
+                    let (clothes, missing, extract_summary) =
+                        extract_clothing_from_pieces(pieces, &LUCIA_BODY, true);
                     let in_shop = crate::undress::in_shop_or_wardrobe(log::ms());
                     if !clothes.is_empty() && is_mandy_default_look(&clothes) && !in_shop {
                         let has_non_default_target = PLAYER_TARGET
@@ -1292,6 +1318,10 @@ unsafe extern "C" fn outfit_entered(regs: *mut Regs) {
                         diag_player(format_args!(
                             "player-outfit: passed Mandy kind=3 (ped={ped:#x} caller=+{caller_rva:#x} id={id:#010x} filed={filed:#010x} pieces={} clothes={count}); cleared stale story target",
                             pieces.len()
+                        ));
+                        diag_player(format_args!(
+                            "player-outfit: kind=3 raw [{}]",
+                            extract_summary.join(" ")
                         ));
                     }
                 }
