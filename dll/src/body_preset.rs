@@ -40,6 +40,11 @@ const PRESET: [(u32, f32); 14] = [
     (0x525a_6395, 0.40), // Thighs fat: more
 ];
 
+/// Muscle/weight channels also owned by `mandy_muscle` (when it is active, it sets them). 
+const DYNAMIC_IDS: [u32; 7] = [
+    0x0978_bf99, 0x9e37_dc2e, 0x2267_feeb, 0x4c92_b04a, 0x798a_a11f, 0xb65f_7951, 0x525a_6395,
+];
+
 static BASE: AtomicUsize = AtomicUsize::new(0);
 static SITES_OK: AtomicBool = AtomicBool::new(false);
 static LAST_POLL_MS: AtomicU64 = AtomicU64::new(0);
@@ -183,9 +188,13 @@ pub fn tick(now: u64) {
     if cur.is_empty() {
         return;
     }
+    let muscle_on = crate::mandy_muscle::controlling();
     let mut set = 0usize;
     let mut found = 0usize;
     for &(id, want) in &PRESET {
+        if muscle_on && DYNAMIC_IDS.contains(&id) {
+            continue;
+        }
         if let Some(&(_, v)) = cur.iter().find(|(i, _)| *i == id) {
             found += 1;
             if (v - want).abs() > 0.002 {

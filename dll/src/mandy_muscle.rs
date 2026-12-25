@@ -26,7 +26,7 @@
 //!   `MUSCLE` or `BODYWEIGHT` changes, so physique persists across every outfit/wardrobe/undress change
 //!   and stays synced onto cutscene/mirror Mandy peds from `player_ped()`.
 
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use super::{log, mem};
 
@@ -187,6 +187,12 @@ static DESIRED_NORMAL_TIER: AtomicU32 = AtomicU32::new(TIER_BASELINE);
 /// Last tier committed via composer refresh (`u32::MAX` = not yet synced this session).
 static APPLIED_NORMAL_TIER: AtomicU32 = AtomicU32::new(u32::MAX);
 static LOG_COUNT: AtomicU32 = AtomicU32::new(0);
+/// True once the module has written its 24 muscle/weight channels (the body-preset skips those ids).
+static CONTROL_OK: AtomicBool = AtomicBool::new(false);
+
+pub fn controlling() -> bool {
+    CONTROL_OK.load(Ordering::Acquire)
+}
 static FLEX_LOG_COUNT: AtomicU32 = AtomicU32::new(0);
 
 #[inline]
@@ -481,6 +487,9 @@ fn apply_for_mandy_ped(ped: usize, reason: &str) {
     }
 
     let (expr_ok, rig_ok) = write_physique_channels(ped, t, w);
+    if expr_ok || rig_ok {
+        CONTROL_OK.store(true, Ordering::Release);
+    }
 
     if reason != "rebuild" || LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 40 {
         log::line(format_args!(
