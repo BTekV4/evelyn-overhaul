@@ -86,18 +86,20 @@ const RVA_NATIVES_LOCK: usize = 0x0aad_44e0;
 
 // --- Character & body hashes ---
 const LUCIA_KEY: u64 = 0x6b13_b6b4_3f95_9856;
-const MANDY_KEY: u64 = 0x9546_0bfd_b390_7738;
+// EVELYN ANDREWS swap: model key = murmur3_x64_128("cs_evelyn_andrews") low 64 bits
+// (same hash family as Mandy's key: murmur3_x64_128("cs_mandy") == 0x9546_0bfd_b390_7738).
+const MANDY_KEY: u64 = 0x0f44_9c92_0c32_c876;
 /// Dancer ped model (`packs.rpf@3a60010`) that registers BOTH Mandy's skintone-matched nipples
 /// (`0x768f_20fb`) AND Mandy's skintone-matched female genitals (`0x1ee1_efb2`, lower diffuse
 /// `0x02c1b0930d8c1f3f`, byte-for-byte identical to Mandy's `bodylowers` `0x2d33_8191`).
-const MANDY_TONE_MODEL_KEY: u64 = 0x60c2_ed33_168c_a0ab;
+const MANDY_TONE_MODEL_KEY: u64 = 0; // Evelyn tone model not identified: lookup(0) is None (graceful)
 
-const MANDY_BODY_UPPERS: u32 = 0x806b_7d17;
-const MANDY_BODY_LOWERS: u32 = 0x2d33_8191;
-const MANDY_HEAD: u32 = 0xda41_b1ae;
-const MANDY_DEFAULT_TANK: u32 = 0x00f9_06ae;
-const MANDY_DEFAULT_SHORTS: u32 = 0xf7b4_7268;
-const MANDY_DEFAULT_NECKLACE: u32 = 0xbcb9_eef9;
+const MANDY_BODY_UPPERS: u32 = 0x2e98_3408; // Evelyn bodyuppers (modmee: upper 2e983408)
+const MANDY_BODY_LOWERS: u32 = 0x26ed_03a6; // Evelyn bodylowers (modmee: lower 26ed03a6)
+const MANDY_HEAD: u32 = 0xae75_d3a9;        // Evelyn head (modmee: head ae75d3a9)
+const MANDY_DEFAULT_TANK: u32 = 0;
+const MANDY_DEFAULT_SHORTS: u32 = 0;
+const MANDY_DEFAULT_NECKLACE: u32 = 0;
 
 const LUCIA_BODY_UPPERS: u32 = 0x492e_ee75;
 const LUCIA_BODY_LOWERS: u32 = 0x07d2_7af3;
@@ -107,11 +109,11 @@ const MANDY_BODY: [u32; 9] = [
     MANDY_BODY_UPPERS,
     MANDY_BODY_LOWERS,
     MANDY_HEAD,
-    0x4f8b_73eb, // Mandy default hair
-    0x5d78_8b10, // Mandy default hair color
-    0xd915_aece, // Mandy bodyshape preset
-    0x768f_20fb, // Mandy-tone nipples
-    0x1ee1_efb2, // Mandy-tone female genitals
+    0xbf17_95af, // Evelyn default hair (hair kit BF1795AF)
+    0,           // hair color: not identified yet
+    0,           // bodyshape preset: not identified yet
+    0,           // tone-matched nipples: not identified yet
+    0,           // tone-matched genitals: not identified yet
     0x1058_a252, // shared fr1 pubic hair
 ];
 

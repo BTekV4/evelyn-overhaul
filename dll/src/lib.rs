@@ -47,9 +47,12 @@ pub extern "C" fn bbc_mod_init(base: usize, tls_index: u32) {
         rpf_sig::install(base);
         text_labels::install(base);
         mandy_swap::install(base);
-        mandy_muscle::install(base);
-        mandy_hair::install(base);
-        undress::install(base);
+        // EVELYN v0.1: these modules are still built around Mandy's own data (muscle baselines,
+        // hair / hair-color catalog ids, tone-matched nude items) and are disabled until their
+        // Evelyn values are known.
+        // mandy_muscle::install(base);
+        // mandy_hair::install(base);
+        // undress::install(base);
         log::line(format_args!("mandy-overhaul universal DLL init complete"));
     });
 }
