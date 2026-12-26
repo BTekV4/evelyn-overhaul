@@ -58,8 +58,7 @@ const LUCIA_NIPPLES: u32 = 0xc4a5_0ff5;
 /// Lucia's bare-layer items carried by revealing outfits (e.g. ExtendedShops NPC clothing) ->
 /// Evelyn's tone-matched equivalents: (lucia item, evelyn item, slot). Without the swap they
 /// are dropped as body and the skin shows nothing where they should be.
-const NUDE_SWAP: [(u32, u32, u32); 3] = [
-    (0xc4a5_0ff5, 0x768f_20fb, SLOT_BODYNIPPLES), // nipples -> Evelyn's (her nearest bare layer)
+const NUDE_SWAP: [(u32, u32, u32); 2] = [
     (0x5ba5_864b, 0x1ee1_efb2, 0xc8bc_4e01),      // female genitals -> tone-model piece (Evelyn's 0x30724411 has no holder loaded)
     (0x1058_a252, 0x1058_a252, 0xa228_cc57),      // shared fr1 pubic hair
 ];
@@ -67,7 +66,7 @@ const NUDE_SWAP: [(u32, u32, u32); 3] = [
 /// Evelyn's anatomy worn with every look, dressed or not (what Modmee's anatomy did for the played
 /// body): her nipples, vulva and pubic hair, so any revealing outfit shows them.
 const EVELYN_ANATOMY: [(u32, u32); 3] = [
-    (0x768f_20fb, SLOT_BODYNIPPLES),
+    (LUCIA_NIPPLES, SLOT_BODYNIPPLES),
     (0x1ee1_efb2, 0xc8bc_4e01),
     (0x1058_a252, 0xa228_cc57),
 ];
@@ -317,6 +316,11 @@ static HAS_NPC_WORK: AtomicBool = AtomicBool::new(false);
 static HAS_NPC_STORY: AtomicBool = AtomicBool::new(false);
 static IN_FRAME_TICK: AtomicBool = AtomicBool::new(false);
 static WAS_IN_SHOP: AtomicBool = AtomicBool::new(false);
+static LAST_SHOP_MS: AtomicU64 = AtomicU64::new(0);
+/// The shop only signals while its UI changes: keep the session open this long after the last one.
+const SHOP_EXIT_GRACE_MS: u64 = 8_000;
+/// Fixed epoch for a clone dressed from the player's custom outfit: dress it once, then leave it.
+const CLONE_CUSTOM_EPOCH: u64 = u64::MAX;
 static FRAME_TICKS: AtomicU64 = AtomicU64::new(0);
 static LAST_RESOLVE_MS: AtomicU64 = AtomicU64::new(0);
 static LAST_SCRIPT_MS: AtomicU64 = AtomicU64::new(0);
@@ -629,12 +633,12 @@ fn has_lucia_core_body(pieces: &[(u32, u32)]) -> bool {
 
 /// True when `clothing` is Mandy's default crop-top + jean-shorts + gold-necklace look.
 fn is_mandy_default_look(clothing: &[(u32, u32, u32)]) -> bool {
-    let has = |id: u32| clothing.iter().any(|&(ci, _, _)| ci == id);
+    let has = |id: u32| id != 0 && clothing.iter().any(|&(ci, _, _)| ci == id);
     has(MANDY_DEFAULT_TANK) && has(MANDY_DEFAULT_SHORTS) && has(MANDY_DEFAULT_NECKLACE)
 }
 
 fn is_mandy_default_worn(cur: &[WornPiece]) -> bool {
-    let has = |id: u32| cur.iter().any(|w| w.item == id);
+    let has = |id: u32| id != 0 && cur.iter().any(|w| w.item == id);
     has(MANDY_DEFAULT_TANK) && has(MANDY_DEFAULT_SHORTS) && has(MANDY_DEFAULT_NECKLACE)
 }
 
@@ -806,7 +810,7 @@ fn extract_clothing_from_pieces(
 
 /// Evelyn's bare-layer pieces (as worn on the swapped body): kept in live-worn snapshots so a
 /// revealing outfit does not lose its nipples/genitals on a re-snapshot.
-const EVELYN_NUDE: [u32; 3] = [0x768f_20fb, 0x1ee1_efb2, 0x1058_a252];
+const EVELYN_NUDE: [u32; 3] = [LUCIA_NIPPLES, 0x1ee1_efb2, 0x1058_a252];
 
 /// Lock-free extraction of wearable clothing from a live ped's `worn()` list.
 fn extract_worn_clothing(cur: &[WornPiece]) -> ClothingList {
@@ -1322,7 +1326,8 @@ unsafe extern "C" fn outfit_entered(regs: *mut Regs) {
                         CUSTOM_RECOVERIES.store(0, Ordering::Relaxed);
                         let count = clothes.len();
                         if let Ok(mut custom) = PLAYER_CUSTOM_CLOTHING.lock() {
-                            if clothes.is_empty() || is_mandy_default_look(&clothes) {
+                            // missing > 0: partial list; the 1 s live scan snapshots it instead.
+                            if missing > 0 || clothes.is_empty() || is_mandy_default_look(&clothes) {
                                 *custom = None;
                             } else {
                                 *custom = Some(clothes);
@@ -1340,9 +1345,12 @@ unsafe extern "C" fn outfit_entered(regs: *mut Regs) {
                     }
                 }
             } else if is_player {
-                diag_player(format_args!(
-                    "player-outfit: pass-through (ped={ped:#x} caller=+{caller_rva:#x} id={id:#010x} filed={filed:#010x} kind={kind:#x})"
-                ));
+                static PASS_LOGS: AtomicU32 = AtomicU32::new(0);
+                if PASS_LOGS.fetch_add(1, Ordering::Relaxed) < 40 {
+                    log::line(format_args!(
+                        "player-outfit: pass-through (ped={ped:#x} caller=+{caller_rva:#x} id={id:#010x} filed={filed:#010x} kind={kind:#x})"
+                    ));
+                }
             }
         }
     } else if mandy_rec != 0 && record == mandy_rec {
@@ -2040,7 +2048,7 @@ fn clone_target_for_ped(ped: usize, now: u64) -> Option<StoryTarget> {
         if let Some(ref c) = *custom {
             if !c.is_empty() {
                 return Some(StoryTarget {
-                    epoch: CUSTOM_EPOCH.load(Ordering::Relaxed),
+                    epoch: CLONE_CUSTOM_EPOCH,
                     id: 0,
                     filed: 0,
                     look_ptr: 0,
@@ -2187,7 +2195,13 @@ fn apply_target_to_ped(
 fn apply_pending_story_outfits(now: u64) {
     let cur_frames = FRAME_TICKS.load(Ordering::Relaxed);
     let player = player_ped().filter(|&p| on_lucias_model(p));
-    let in_shop = crate::undress::in_shop_or_wardrobe(now);
+    let shop_signal = crate::undress::in_shop_or_wardrobe(now);
+    if shop_signal {
+        LAST_SHOP_MS.store(now, Ordering::Relaxed);
+    }
+    let in_shop = shop_signal
+        || (WAS_IN_SHOP.load(Ordering::Relaxed)
+            && now.saturating_sub(LAST_SHOP_MS.load(Ordering::Relaxed)) < SHOP_EXIT_GRACE_MS);
     let mut more_work = false;
 
     // 1. Track shop/wardrobe sessions on player so we never fight the wardrobe UI and immediately
@@ -2208,6 +2222,8 @@ fn apply_pending_story_outfits(now: u64) {
                 let clothes = extract_worn_clothing(&cur);
                 let count = clothes.len();
                 let is_def = is_mandy_default_look(&clothes);
+                let items: Vec<String> = clothes.iter().map(|c| format!("{:08x}", c.0)).collect();
+                log::line(format_args!("player-custom: exit items [{}]", items.join(" ")));
                 if let Ok(mut custom) = PLAYER_CUSTOM_CLOTHING.lock() {
                     *custom = if clothes.is_empty() || is_def {
                         None
@@ -2408,7 +2424,8 @@ fn apply_pending_story_outfits(now: u64) {
     }
 
     // 5. Apply / watchdog for non-player clone LUCIA_MODEL peds (completely isolated from player).
-    let peds = target_lucia_peds(now);
+    // A shop/wardrobe preview may be a clone ped: do not write on clones while the session is open.
+    let peds = if in_shop { Vec::new() } else { target_lucia_peds(now) };
     for ped in peds {
         if Some(ped) == player {
             continue;
@@ -2756,7 +2773,8 @@ mod tests {
             (MANDY_DEFAULT_SHORTS, BASE_VARIANT, 0x9173_11a8),
             (MANDY_DEFAULT_NECKLACE, BASE_VARIANT, 0x284f_1925),
         ];
-        assert!(is_mandy_default_look(&def));
+        // Evelyn's default pieces are not identified (hash 0): nothing counts as default.
+        assert!(!is_mandy_default_look(&def));
 
         // Custom outfit keeping Mandy's tank top + custom skirt is NOT treated as default.
         let custom_with_tank = vec![

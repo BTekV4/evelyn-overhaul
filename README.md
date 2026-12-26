@@ -18,7 +18,7 @@ It keeps our own Italian voice pack (Giorgia voice) and leaves the game texts wi
 | default hair `0x4f8b73eb`, hair color `0x5d788b10` | hair `0xbf1795af` (hair color not identified yet) |
 | `mandy_muscle` baselines from Mandy's shape (`0xd915aece`) | baselines from Evelyn's own body controls |
 | `mandy_hair` (Mandy hairstyle in hair salons) | disabled (still uses Mandy ids) |
-| `undress` wheel (tone-matched nude items) | re-enabled: nipples `0x768f20fb` (Evelyn's nearest per BARE_NEAREST on her uppers `0x2e983408`), genitals `0x1ee1efb2` (tone within 1 RGB unit), pubic `0x1058a252`; the tone model `0x60c2ed33168ca0ab` is requested again |
+| `undress` wheel (tone-matched nude items) | re-enabled: nipples `0xc4a50ff5` (Lucia's bare layer, slot `0x560bfb65` — the same layer Modmee put on Evelyn's body; the tone piece `0x768f20fb` is no longer used), genitals `0x1ee1efb2` (tone within 1 RGB unit), pubic `0x1058a252`; the tone model `0x60c2ed33168ca0ab` is requested again |
 | text patches `Lucia -> Mandy` in `patches/rpf_lite` | not used: the texts keep "Lucia" |
 | 3.3 GB Mandy voice pack | our `story000.rpf` (Giorgia voice, Italian) |
 
@@ -31,6 +31,8 @@ matches upstream's `MANDY_KEY`, `mmh3_64("cs_evelyn_andrews") = 0x0f449c920c32c8
   RVAs and layout from the Modmee Character Editor source, credited there to KLVS and Z-ROX). The face is not touched.
 - **`mandy_muscle.rs`**: re-enabled with Evelyn's 12 muscle + 12 weight baselines; as the muscle / body-weight
   attributes grow, those 24 channels scale from those baselines. The 7 preset ids the module owns are skipped by the preset.
+- **Outfit changes in shops/wardrobe (v0.8)**: the shop session now lasts 8 s after the last UI signal, clone peds are not written while a shop session is open, a clone dressed from the player's custom outfit is dressed once (fixed `CLONE_CUSTOM_EPOCH`), partial worn lists (`missing > 0`) are not saved as custom outfits, and `is_mandy_default_*` ignores hash 0 (Evelyn has no default outfit id: nothing counts as default).
+- **Nipples (v0.8)**: `EVELYN_ANATOMY` / `EVELYN_NUDE` / the CLOTHES wheel use `0xc4a50ff5` (Lucia's bare layer) instead of `0x768f20fb`; the `c4a50ff5 -> 768f20fb` swap is removed.
 
 ## Install (single package, hard-linked mirror — as upstream)
 

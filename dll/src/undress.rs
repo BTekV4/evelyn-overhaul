@@ -113,7 +113,7 @@ const PAD_BTN_DPAD_DOWN: u32 = 14;
 const FOCUS_NONE: u32 = 0xA;
 
 const BASE_VARIANT: u32 = 0x44E2_1C90; // joaat("base")
-const MANDY_TOP: &[(u32, u32)] = &[(0x768F_20FB, 0x560B_FB65)];
+const MANDY_TOP: &[(u32, u32)] = &[(0xC4A5_0FF5, 0x560B_FB65)];
 const MANDY_BOTTOM: &[(u32, u32)] = &[
     (0x1EE1_EFB2, 0xC8BC_4E01),
     (0x1058_A252, 0xA228_CC57),
